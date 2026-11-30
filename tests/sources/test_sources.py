@@ -18,6 +18,7 @@ from fah.sources.earthdata import EarthdataClient, RangeFile
 from fah.sources.gfs import EarthEngineGfs
 from fah.sources.goes import GoesArchive
 from fah.sources.gridmet import GridmetService
+from fah.sources.hdf5 import Hdf5Ranges
 from fah.sources.hrrr import HrrrArchive
 from fah.sources.http import HttpClient, ParallelMap
 from fah.sources.ics209 import Ics209Archive
@@ -221,6 +222,53 @@ def test_range_file_reads_hdf5_through_a_signed_redirect(tmp_path):
     assert fo.fetched < p.stat().st_size and all(a is None for u, a in s.calls if "amazonaws" in u)
     with pytest.raises(PermissionError, match="EARTHDATA_TOKEN"):
         RangeFile(RangeSess(b"", login=True), "https://data.lpdaac.earthdatacloud.nasa.gov/x.h5", "tok")
+
+
+def test_hdf5_ranges_are_the_chunks_a_window_touches(tmp_path):
+    h5py = pytest.importorskip("h5py")
+    p = tmp_path / "x.nc"
+    data = np.arange(100 * 50, dtype="u2").reshape(100, 50)
+    with h5py.File(p, "w") as f:
+        f.create_dataset("scans", data=data, chunks=(10, 50), compression="gzip", shuffle=True)
+        f.create_dataset("flat", data=data)
+        f.create_dataset("unwritten", shape=(20, 50), dtype="u2", chunks=(10, 50))
+    with h5py.File(p, "r") as f:
+        ds = f["scans"]
+        want = [(i.byte_offset, i.size) for i in (ds.id.get_chunk_info_by_coord((r, 0)) for r in (20, 30, 40))]
+        assert Hdf5Ranges.of(ds, (slice(23, 47), slice(5, 9))) == want  # rows 23..46: chunks 20, 30, 40
+        assert len(Hdf5Ranges.of(ds)) == 10 and Hdf5Ranges.of(ds, (slice(5, 5), slice(None))) == []
+        off = f["flat"].id.get_offset()
+        assert Hdf5Ranges.of(f["flat"], (slice(2, 4), slice(None))) == [(off + 2 * 50 * 2, 2 * 50 * 2)]
+        assert Hdf5Ranges.of(f["unwritten"]) == []
+
+
+def test_range_spans_merge_near_ranges_and_cut_long_runs():
+    rs = [(0, 10), (10, 5), (100, 10), (5, 3)]
+    assert RangeFile.spans(rs, gap=0, max_span=1 << 20) == [(0, 15), (100, 10)]
+    assert RangeFile.spans(rs, gap=100, max_span=1 << 20) == [(0, 110)]
+    assert RangeFile.spans(rs, gap=100, max_span=12) == [(0, 15), (100, 10)]  # closed at 12+, never inside a range
+
+
+def test_range_file_prefetch_serves_the_window_from_memory(tmp_path):
+    h5py = pytest.importorskip("h5py")
+    p = tmp_path / "x.nc"
+    data = np.random.default_rng(0).integers(0, 4000, (300, 200)).astype("u2")
+    with h5py.File(p, "w") as f:
+        f.create_dataset("observation_data/I04", data=data, chunks=(10, 200), compression="gzip", shuffle=True)
+    url = "https://data.laadsdaac.earthdatacloud.nasa.gov/prod-lads/VNP02IMG/x.nc"
+    reads = {}
+    for prefetch in (False, True):
+        fo = RangeFile(RangeSess(p.read_bytes()), url, "tok", block=4096)
+        with h5py.File(fo, "r") as f:
+            ds = f["observation_data/I04"]
+            sel = (slice(120, 200), slice(7, 9))
+            if prefetch:
+                fo.prefetch(Hdf5Ranges.of(ds, sel), threads=4)
+            before = fo.requests
+            assert (ds[sel] == data[sel]).all()
+            reads[prefetch] = fo.requests - before
+        fo.close()
+    assert reads[True] < reads[False] and reads[False] >= 8  # 8 chunks, one request each without the prefetch
 
 
 GRID = ("EPSG:4326", (0.25, 0.0, -180.125, 0.0, -0.25, 90.125), 1440, 721)  # cell centres on 0.25 deg

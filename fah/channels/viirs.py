@@ -7,7 +7,9 @@ import multiprocessing
 import time
 from collections.abc import Iterator
 from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor
+from contextlib import ExitStack
 
+import numpy as np
 import pandas as pd
 import requests
 
@@ -17,7 +19,8 @@ from fah.core.fire import Fire
 from fah.core.geometry import BoundingBox, PixelWindow
 from fah.core.result import FetchResult
 from fah.core.secrets import Secrets
-from fah.sources.earthdata import EarthdataClient
+from fah.sources.earthdata import EarthdataClient, RangeFile
+from fah.sources.hdf5 import Hdf5Ranges
 from fah.sources.http import ParallelMap
 from fah.storage.attrs import NetcdfAttrs
 from fah.storage.viirs_file import ViirsFile
@@ -46,7 +49,11 @@ class ViirsChannel(SharedDownloadChannel):
     GEOLOCATION = ("latitude", "longitude", "sensor_zenith", "solar_zenith")
     MASK_PAD_KM = 2.0  # pixels up to this far outside the region are kept (edge resampling); beyond: fill
     POOL = "process"  # h5py serialises reads within a process: granules go to worker processes
-    WORKERS = 8
+    WORKERS = 12  # granules in flight: mostly waiting on the network (~2 s CPU per granule)
+    PREFETCH_THREADS = 8  # range requests in flight per worker (requests pools 10 connections per host)
+    SCOUT_STRIDE = 4  # scans: the geolocation is first read for every 4th scan (~48 km apart along track)...
+    SCOUT_PAD_KM = 50.0  # ...and in full around those passing within this of a fire's region (2 scans: ~36 km)
+    BLOCK = 256 << 10  # block reads left after the prefetch (chunk-index nodes, headers): small, they are scattered
 
     def check_ready(self) -> None:
         EarthdataClient.token()
@@ -153,38 +160,71 @@ class ViirsChannel(SharedDownloadChannel):
     def read_granule(cls, job: tuple) -> tuple:
         """One granule for every fire on it (runs in a worker process). job = (key, entry, [(fire_id, region)]).
         -> (key, {fire_id: crop}, bytes downloaded, error or None). The fire windows come from the 750 m geolocation
-        (a quarter of the 375 m one); I-band windows follow from them (PixelWindow.m_to_i)."""
+        (a quarter of the 375 m one); I-band windows follow from them (PixelWindow.m_to_i).
+
+        Each product is opened once. Every chunk the windows touch is looked up in the files' chunk indexes and
+        fetched up front, in parallel, before h5py reads it from memory (L1B stores a chunk per scan, so a window is a
+        run of chunks per band, often interleaved with other bands): far fewer bytes and round trips than reading
+        block by block."""
         import h5py
 
         key, e, fires = job
         session = requests.Session()
         session.headers["User-Agent"] = RunContext.USER_AGENT
         earthdata = EarthdataClient(session)
-        opened = []
+        opened: list = []
+        handles: dict[str, tuple] = {}
 
-        def open_h5(prod: str):
-            fo = earthdata.open_remote(e[prod], EarthdataClient.token())
-            opened.append(fo)
-            return h5py.File(fo, "r")
+        def remote(prod: str):
+            return earthdata.open_remote(e[prod], EarthdataClient.token(), block=cls.BLOCK)
 
         try:
-            has_m = "02MOD" in e and "03MOD" in e
-            with open_h5("03MOD" if has_m else "03IMG") as g:
+            prods = [p for p in cls.PRODUCTS if p in e]
+            with ThreadPoolExecutor(len(prods)) as ex:  # signed URLs and first blocks of all four files at once
+                fos = dict(zip(prods, ex.map(remote, prods), strict=True))
+            opened += fos.values()
+            with ExitStack() as stack:
+
+                def h5(prod: str) -> tuple:  # (h5py.File, remote file), opened once per granule
+                    if prod not in handles:
+                        handles[prod] = (stack.enter_context(h5py.File(fos[prod], "r")), fos[prod])
+                    return handles[prod]
+
+                has_m = "02MOD" in e and "03MOD" in e
+                g, g_fo = h5("03MOD" if has_m else "03IMG")
                 gl = g["geolocation_data"]
-                lat, lon = gl["latitude"][:], gl["longitude"][:]
-            wins = {
-                fid: w for fid, box in fires if (w := PixelWindow.of_points(lat, lon, BoundingBox(*box))) is not None
-            }
-            crops: dict[str, dict] = {}
-            if wins:
-                with open_h5("02IMG") as fi, open_h5("03IMG") as gi:
+                lat, lon = cls._geolocation(gl, g_fo, [BoundingBox(*box) for _, box in fires])
+                wins = {
+                    fid: w
+                    for fid, box in fires
+                    if (w := PixelWindow.of_points(lat, lon, BoundingBox(*box))) is not None
+                }
+                crops: dict[str, dict] = {}
+                if wins:
+                    (fi, fi_fo), (gi, gi_fo) = h5("02IMG"), h5("03IMG")
                     obs_i, geo_i = fi["observation_data"], gi["geolocation_data"]
                     i_shape = geo_i["latitude"].shape
-                    glob = NetcdfAttrs.clean(fi.attrs)
-                    luts: dict = {}
+                    plan = {}
                     for fid, w in wins.items():
                         m_win = w.grown(1, lat.shape) if has_m else None
-                        i_win = m_win.m_to_i(i_shape) if has_m else w.grown(2, i_shape)
+                        plan[fid] = (m_win, m_win.m_to_i(i_shape) if has_m else w.grown(2, i_shape))
+                    i_wins = [iw for _, iw in plan.values()]
+                    wants = [
+                        (fi_fo, cls._ranges(obs_i, cls.I_BANDS, i_shape, i_wins)),
+                        (gi_fo, cls._ranges(geo_i, cls.GEOLOCATION, i_shape, i_wins)),
+                    ]
+                    if has_m:
+                        fm, fm_fo = h5("02MOD")
+                        obs_m, m_wins = fm["observation_data"], [mw for mw, _ in plan.values()]
+                        wants += [
+                            (fm_fo, cls._ranges(obs_m, cls.M_BANDS, lat.shape, m_wins)),
+                            (g_fo, cls._ranges(gl, cls.GEOLOCATION, lat.shape, m_wins)),
+                        ]
+                    RangeFile.prefetch_all(wants, cls.PREFETCH_THREADS)
+                    glob = NetcdfAttrs.clean(fi.attrs)
+                    luts_i: dict = {}
+                    luts_m: dict = {}
+                    for fid, (m_win, i_win) in plan.items():
                         crops[fid] = {
                             "i_win": i_win,
                             "m_win": m_win,
@@ -192,18 +232,14 @@ class ViirsChannel(SharedDownloadChannel):
                             "m": {},
                             "i": {
                                 **cls._window_of(geo_i, cls.GEOLOCATION, i_shape, i_win, {}),
-                                **cls._window_of(obs_i, cls.I_BANDS, i_shape, i_win, luts),
+                                **cls._window_of(obs_i, cls.I_BANDS, i_shape, i_win, luts_i),
                             },
                         }
-                if has_m:
-                    with open_h5("02MOD") as fm, open_h5("03MOD") as gm:
-                        obs_m, geo_m = fm["observation_data"], gm["geolocation_data"]
-                        luts = {}
-                        for c in crops.values():
-                            geo = cls._window_of(geo_m, cls.GEOLOCATION, lat.shape, c["m_win"], {})
-                            c["m"] = {
+                        if has_m:
+                            geo = cls._window_of(gl, cls.GEOLOCATION, lat.shape, m_win, {})
+                            crops[fid]["m"] = {
                                 **{f"m_{k}": v for k, v in geo.items()},
-                                **cls._window_of(obs_m, cls.M_BANDS, lat.shape, c["m_win"], luts),
+                                **cls._window_of(obs_m, cls.M_BANDS, lat.shape, m_win, luts_m),
                             }
             return key, crops, sum(getattr(f, "fetched", 0) for f in opened), None
         except Exception as ex:  # noqa: BLE001  (reported per granule; the pool must not stop)
@@ -217,20 +253,83 @@ class ViirsChannel(SharedDownloadChannel):
             for f in opened:
                 f.close()
 
+    @classmethod
+    def _geolocation(cls, gl, fo, boxes: list[BoundingBox]) -> tuple[np.ndarray, np.ndarray]:
+        """(lat, lon) of the swath, read where the fires can be and NaN (in no box) elsewhere: every SCOUT_STRIDE-th
+        scan (and the last) first, then every scan within SCOUT_STRIDE / 2 of a scouted one passing within
+        SCOUT_PAD_KM of a region. Scans are ~12 km apart along track, so a scan holding a region pixel is at most
+        SCOUT_STRIDE / 2 scans from a scouted one, whose nearest pixels are then well within SCOUT_PAD_KM of the
+        region: every region pixel is read, and the windows are those of the whole swath, from about a third of
+        its bytes. Without a chunk per scan (or with few scans) the whole swath is read."""
+        lat_ds, lon_ds = gl["latitude"], gl["longitude"]
+        rows = lat_ds.shape[0]
+        per = lat_ds.chunks[0] if lat_ds.chunks else rows  # rows per scan: one chunk per scan in L1B
+        n = -(-rows // per)
+        lat, lon = np.full(lat_ds.shape, np.nan, lat_ds.dtype), np.full(lon_ds.shape, np.nan, lon_ds.dtype)
+
+        def read(scans: list[int]) -> None:
+            runs = []  # consecutive scans as row runs, each read in one call
+            for s in scans:
+                if runs and runs[-1][1] == s * per:
+                    runs[-1][1] = min((s + 1) * per, rows)
+                else:
+                    runs.append([s * per, min((s + 1) * per, rows)])
+            sels = [(slice(a, b), slice(None)) for a, b in runs]
+            RangeFile.prefetch_all([(fo, [r for sel in sels for d in (lat_ds, lon_ds) for r in Hdf5Ranges.of(d, sel)])],
+                                   cls.PREFETCH_THREADS)  # fmt: skip
+            for sel in sels:
+                lat[sel], lon[sel] = lat_ds[sel], lon_ds[sel]
+
+        if n <= 2 * cls.SCOUT_STRIDE:
+            read(list(range(n)))
+            return lat, lon
+        scout = sorted({*range(0, n, cls.SCOUT_STRIDE), n - 1})
+        read(scout)
+        near = [b.buffered(cls.SCOUT_PAD_KM) for b in boxes]
+        hits = [s for s in scout if any(b.contains(lat[s * per : (s + 1) * per], lon[s * per : (s + 1) * per]).any()
+                                        for b in near)]  # fmt: skip
+        k = cls.SCOUT_STRIDE // 2
+        read(sorted({t for s in hits for t in range(max(s - k, 0), min(s + k + 1, n))} - set(scout)))
+        return lat, lon
+
     @staticmethod
-    def _window_of(group, prefixes: tuple[str, ...], shape: tuple[int, int], win: PixelWindow, luts: dict) -> dict:
-        """{name: (array, attrs)}: the window of every 2-D dataset of `shape` whose name starts with one of prefixes,
-        and every 1-D numeric dataset with such a name (look-up tables) whole, read once per granule."""
+    def _datasets(group, prefixes: tuple[str, ...], shape: tuple[int, int]) -> list[tuple[str, object, bool]]:
+        """[(name, dataset, windowed)]: every numeric dataset whose name starts with one of prefixes, windowed when
+        it is 2-D of `shape`, whole when 1-D (look-up tables); others are left out."""
         import h5py
 
-        rows, cols = win.slices()
-        out = {}
-        for name, ds in group.items():
-            if not isinstance(ds, h5py.Dataset) or not name.startswith(prefixes) or ds.dtype.kind not in "iuf":
+        out = []
+        for name in group:  # names first: datasets that do not match are never opened (each costs a header read)
+            if not name.startswith(prefixes):
+                continue
+            ds = group[name]
+            if not isinstance(ds, h5py.Dataset) or ds.dtype.kind not in "iuf":
                 continue
             if ds.shape == tuple(shape):
-                out[name] = (ds[rows, cols], NetcdfAttrs.portable(ds.attrs))
+                out.append((name, ds, True))
             elif ds.ndim == 1:
+                out.append((name, ds, False))
+        return out
+
+    @classmethod
+    def _ranges(cls, group, prefixes: tuple[str, ...], shape: tuple[int, int], wins: list[PixelWindow]) -> list:
+        """The byte ranges _window_of reads from group for these windows."""
+        out: list[tuple[int, int]] = []
+        for _, ds, windowed in cls._datasets(group, prefixes, shape):
+            for w in wins if windowed else [None]:
+                out += Hdf5Ranges.of(ds, w.slices() if w else None)
+        return out
+
+    @classmethod
+    def _window_of(cls, group, prefixes: tuple[str, ...], shape: tuple[int, int], win: PixelWindow, luts: dict) -> dict:
+        """{name: (array, attrs)}: the window of every 2-D dataset of `shape` whose name starts with one of prefixes,
+        and every 1-D numeric dataset with such a name (look-up tables) whole, read once per granule."""
+        rows, cols = win.slices()
+        out = {}
+        for name, ds, windowed in cls._datasets(group, prefixes, shape):
+            if windowed:
+                out[name] = (ds[rows, cols], NetcdfAttrs.portable(ds.attrs))
+            else:
                 if name not in luts:
                     luts[name] = (ds[:], NetcdfAttrs.portable(ds.attrs))
                 out[name] = luts[name]

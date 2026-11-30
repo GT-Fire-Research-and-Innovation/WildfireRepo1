@@ -7,10 +7,14 @@ https://urs.earthdata.nasa.gov > Generate Token (valid 60 days)."""
 
 from __future__ import annotations
 
+import bisect
 import io
 import re
+import threading
 import time
 from collections import OrderedDict
+from collections.abc import Iterable
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from urllib.parse import urljoin, urlparse
 
@@ -134,9 +138,9 @@ class EarthdataClient:
 
     # ------------------------------------------------------------------------------------- reads
 
-    def open_remote(self, url: str, token: str | None = None) -> RangeFile:
-        """A file-like object h5py can read, fetched by byte range."""
-        return RangeFile(self.session, url, token)
+    def open_remote(self, url: str, token: str | None = None, **options) -> RangeFile:
+        """A file-like object h5py can read, fetched by byte range (options: RangeFile's block, cache_blocks...)."""
+        return RangeFile(self.session, url, token, **options)
 
     def download(self, url: str, dst: Path, token: str | None = None, tries: int = 5, timeout: float = 600) -> Path:
         """A whole file (for formats h5py cannot read, such as HDF4). The token goes to NASA hosts only: requests
@@ -173,7 +177,13 @@ class RangeFile(io.RawIOBase):
     The first request follows the redirects by hand: the token goes to NASA hosts only, and the final URL (a signed
     S3 URL on Earthdata Cloud) is kept for every later range. Reads go through an LRU cache of `block`-byte blocks;
     a read longer than two blocks is fetched in one request. A signed URL that has expired (403) is resolved again
-    once. `fetched` counts the bytes downloaded."""
+    once. `fetched` counts the bytes downloaded, `requests` the range requests.
+
+    prefetch() fetches known byte ranges (Hdf5Ranges: the chunks a read will touch) in parallel, nearby ones merged,
+    and later reads inside them are served from memory, so a read costs its own bytes instead of whole blocks."""
+
+    MERGE_GAP = 64 << 10  # ranges this close are fetched as one: a request costs more than this many bytes
+    MAX_SPAN = 8 << 20  # merged ranges are cut at about this size, so one long run is fetched in parallel
 
     def __init__(
         self,
@@ -188,17 +198,28 @@ class RangeFile(io.RawIOBase):
         super().__init__()
         self.session, self.url, self.token = session, url, token
         self.block, self.cache_blocks, self.timeout, self.tries = block, cache_blocks, timeout, tries
-        self.pos, self.fetched = 0, 0
+        self.pos, self.fetched, self.requests = 0, 0, 0
         self._cache: OrderedDict[int, bytes] = OrderedDict()
+        self._starts: list[int] = []  # prefetched segments, sorted by start
+        self._segments: list[bytes] = []
+        self._lock = threading.Lock()  # prefetch threads share the counters and the signed URL
         self._resolve()
 
     def _resolve(self) -> None:
+        """Follow the redirects to the final (signed) URL; its answer brings the first block, which holds the HDF5
+        superblock and root group, so opening the file costs no extra round trip."""
         url = self.url
         for _ in range(8):
-            hdr = {"Range": "bytes=0-0"}
+            hdr = {"Range": f"bytes=0-{self.block - 1}"}
             if self.token and EarthdataClient.is_nasa(url):
                 hdr["Authorization"] = f"Bearer {self.token}"
             r = self.session.get(url, headers=hdr, allow_redirects=False, stream=True, timeout=self.timeout)
+            if r.status_code == 206:
+                first = r.content
+                with self._lock:
+                    self.fetched += len(first)
+                    self.requests += 1
+                    self._cache[0] = first
             r.close()
             if r.status_code in (301, 302, 303, 307, 308):
                 nxt = urljoin(url, r.headers["Location"])
@@ -226,18 +247,23 @@ class RangeFile(io.RawIOBase):
         err, resolved = "", False
         for attempt in range(self.tries):
             hdr = {"Range": f"bytes={a}-{b}"}
-            if self.token and EarthdataClient.is_nasa(self.final):
+            url = self.final
+            if self.token and EarthdataClient.is_nasa(url):
                 hdr["Authorization"] = f"Bearer {self.token}"
             try:
-                r = self.session.get(self.final, headers=hdr, timeout=self.timeout)
+                r = self.session.get(url, headers=hdr, timeout=self.timeout)
+                if r.status_code in (200, 206):
+                    with self._lock:
+                        self.fetched += len(r.content)
+                        self.requests += 1
                 if r.status_code == 206 or (r.status_code == 200 and a == 0 and len(r.content) == b + 1):
-                    self.fetched += len(r.content)
                     return r.content
                 if r.status_code == 200:  # server ignored the range: cut it here
-                    self.fetched += len(r.content)
                     return r.content[a : b + 1]
                 if r.status_code == 403 and not resolved:  # signed URL expired
-                    self._resolve()
+                    with self._lock:
+                        if self.final == url:  # not already resolved again by another thread
+                            self._resolve()
                     resolved = True
                     continue
                 if r.status_code != 429 and r.status_code < 500:
@@ -249,6 +275,58 @@ class RangeFile(io.RawIOBase):
                 raise RuntimeError(f"{self.url} bytes {a}-{b}: {err} after {self.tries} tries")
             time.sleep(3 * 2**attempt)
         raise AssertionError("unreachable")
+
+    # ------------------------------------------------------------------------------------- prefetch
+
+    @staticmethod
+    def spans(ranges: Iterable[tuple[int, int]], gap: int, max_span: int) -> list[tuple[int, int]]:
+        """(offset, length) ranges sorted, overlaps and gaps up to `gap` merged, a merged run closed once it reaches
+        `max_span` (never inside a range, so every range lies whole in one span)."""
+        out: list[list[int]] = []
+        for a, n in sorted(set(ranges)):
+            if out and a - out[-1][1] <= gap and out[-1][1] - out[-1][0] < max_span:
+                out[-1][1] = max(out[-1][1], a + n)
+            else:
+                out.append([a, a + n])
+        return [(a, b - a) for a, b in out]
+
+    @classmethod
+    def prefetch_all(cls, wants: Iterable[tuple[object, Iterable[tuple[int, int]]]], threads: int = 8) -> None:
+        """prefetch() for several files at once, all their requests in one pool. Files that are not RangeFiles
+        (local files in tests) are left alone."""
+        jobs = []
+        for fo, ranges in wants:
+            if isinstance(fo, cls):
+                jobs += [(fo, a, n) for a, n in cls.spans(ranges, fo.MERGE_GAP, fo.MAX_SPAN) if not fo._covers(a, n)]
+        if not jobs:
+            return
+        with ThreadPoolExecutor(max(1, min(threads, len(jobs)))) as ex:
+            for (fo, a, _), data in zip(jobs, ex.map(lambda j: j[0]._get(j[1], j[1] + j[2] - 1), jobs), strict=True):
+                fo._add_segment(a, data)
+
+    def prefetch(self, ranges: Iterable[tuple[int, int]], threads: int = 8) -> None:
+        """Fetch these (offset, length) ranges now, in parallel; later reads inside them come from memory."""
+        self.prefetch_all([(self, ranges)], threads)
+
+    def _segment_at(self, a: int, n: int) -> tuple[bytes, int] | None:
+        """(segment, offset in it) of the prefetched segment holding bytes a..a+n-1, or None."""
+        i = bisect.bisect_right(self._starts, a) - 1
+        if i >= 0 and a + n <= self._starts[i] + len(self._segments[i]):
+            return self._segments[i], a - self._starts[i]
+        return None
+
+    def _covers(self, a: int, n: int) -> bool:
+        return self._segment_at(a, n) is not None
+
+    def _add_segment(self, a: int, data: bytes) -> None:
+        i = bisect.bisect_right(self._starts, a)
+        self._starts.insert(i, a)
+        self._segments.insert(i, data)
+
+    def close(self) -> None:
+        self._cache.clear()
+        self._starts, self._segments = [], []
+        super().close()
 
     def _block(self, k: int) -> bytes:
         if k in self._cache:
@@ -282,7 +360,10 @@ class RangeFile(io.RawIOBase):
         n = min(len(out), self.size - self.pos)
         if n <= 0:
             return 0
-        if n >= 2 * self.block:
+        if (hit := self._segment_at(self.pos, n)) is not None:
+            seg, off = hit
+            out[:n] = memoryview(seg)[off : off + n]
+        elif n >= 2 * self.block:
             out[:n] = self._get(self.pos, self.pos + n - 1)
         else:
             done = 0

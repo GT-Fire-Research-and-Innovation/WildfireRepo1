@@ -213,26 +213,33 @@ def test_gfs_series_per_fire_from_shared_requests(tmp_path, monkeypatch, camp_pe
 # ------------------------------------------------------------------------------------- viirs
 
 
-def granule(tmp: Path, prod: str, shape: tuple, lat: np.ndarray, lon: np.ndarray) -> Path:
+def granule(tmp: Path, prod: str, shape: tuple, lat: np.ndarray, lon: np.ndarray, scan: int | None = None) -> Path:
+    """A small L1B-like file. With `scan`, stored as the real ones are: gzip + shuffle, one chunk per scan of `scan`
+    rows (all bands' chunks of a scan written together, as in the geolocation files); without, contiguous."""
     h5py = pytest.importorskip("h5py")
-    p = tmp / f"{prod}.nc"
+    p = tmp / f"{prod}{'' if scan is None else f'-{scan}'}.nc"
+
+    def put(g, name, data):
+        opts = {} if scan is None else {"chunks": (scan, shape[1]), "compression": "gzip", "shuffle": True}
+        return g.create_dataset(name, data=data, **opts)
+
     with h5py.File(p, "w") as f:
         f.attrs["time_coverage_start"] = b"2018-11-10T20:48:00Z"
         f.attrs["DayNightFlag"] = b"Day"
         if prod.startswith("03"):
             g = f.create_group("geolocation_data")
-            g["latitude"], g["longitude"] = lat.astype("f4"), lon.astype("f4")
-            g["sensor_zenith"] = np.full(shape, 1200, "i2")
-            g["sensor_zenith"].attrs["scale_factor"] = np.float32(0.01)
-            g["solar_zenith"] = np.full(shape, 5000, "i2")
+            put(g, "latitude", lat.astype("f4")), put(g, "longitude", lon.astype("f4"))
+            put(g, "height", np.full(shape, 7, "i2"))  # read by nobody
+            put(g, "sensor_zenith", np.full(shape, 1200, "i2")).attrs["scale_factor"] = np.float32(0.01)
+            put(g, "solar_zenith", np.full(shape, 5000, "i2"))
         else:
             g = f.create_group("observation_data")
             bands = ("I01", "I02", "I03", "I04", "I05") if prod == "02IMG" else ("M10", "M11")
             for k, b in enumerate(bands):
-                d = g.create_dataset(b, data=(np.arange(np.prod(shape)).reshape(shape) + 1000 * k).astype("u2"))
+                d = put(g, b, (np.arange(np.prod(shape)).reshape(shape) + 1000 * k).astype("u2"))
                 d.attrs["_FillValue"] = np.array([65535], "u2")
                 d.attrs["scale_factor"] = np.float32(2e-5)
-                g.create_dataset(f"{b}_quality_flags", data=np.zeros(shape, "u2"))
+                put(g, f"{b}_quality_flags", np.zeros(shape, "u2"))
             if prod == "02IMG":
                 g["I04_brightness_temperature_lut"] = np.linspace(200, 400, 65536).astype("f4")
         # The L1B files are netCDF4: every variable's dimensions are HDF5 dimension scales, which leave object
@@ -261,7 +268,7 @@ def test_viirs_granule_is_cropped_on_the_swath_for_each_fire(tmp_path, monkeypat
     entry2 = {**entry, "daynight": "Night", "start": "2018-11-10T09:30:00.000Z",
               **{p: u.replace(".2048.", ".0930.") for p, u in entry.items() if p in files}}  # fmt: skip
     monkeypatch.setattr(
-        EarthdataClient, "open_remote", lambda self, url, token=None: open(files[url.split("/VNP")[1][:5]], "rb")
+        EarthdataClient, "open_remote", lambda self, url, token=None, **kw: open(files[url.split("/VNP")[1][:5]], "rb")
     )
     monkeypatch.setattr(ViirsChannel, "granules",
                         classmethod(lambda cls, s, f: {key: entry, key2: entry2} if f.fire_id != "far" else {}))  # fmt: skip
@@ -328,7 +335,7 @@ def test_viirs_granule_crops_cross_the_process_boundary(tmp_path, monkeypatch, c
     entry = {"sat": "SNPP", "daynight": "Day", "start": "2018-11-10T20:48:00.000Z",
              **{p: f"https://x/VNP{p}.A2018314.2048.002.nc" for p in files}}  # fmt: skip
     monkeypatch.setattr(
-        EarthdataClient, "open_remote", lambda self, url, token=None: open(files[url.split("/VNP")[1][:5]], "rb")
+        EarthdataClient, "open_remote", lambda self, url, token=None, **kw: open(files[url.split("/VNP")[1][:5]], "rb")
     )
     key = ("SNPP", "A2018314", "2048")
     res = pickle.loads(pickle.dumps(ViirsChannel.read_granule((key, entry, [(camp.fire_id, camp.region())]))))
@@ -338,6 +345,94 @@ def test_viirs_granule_crops_cross_the_process_boundary(tmp_path, monkeypatch, c
     assert "DIMENSION_LIST" not in res[1][camp.fire_id]["i"]["I04_brightness_temperature_lut"][1]
 
 
+class Bucket:
+    """A bucket in miniature: byte ranges of local files, by the product in the URL."""
+
+    def __init__(self, files: dict) -> None:
+        self.data = {k: Path(p).read_bytes() for k, p in files.items()}
+
+    def get(self, url, headers=None, allow_redirects=True, stream=False, timeout=None):
+        data = self.data[url.split("/VNP")[1][:5]]
+        a, b = (int(x) for x in headers["Range"].split("=")[1].split("-"))
+        b = min(b, len(data) - 1)
+        r = type("R", (), {"close": lambda s: None})()
+        r.status_code, r.content, r.text = 206, data[a : b + 1], ""
+        r.headers = {"Content-Range": f"bytes {a}-{b}/{len(data)}"}
+        return r
+
+
+def test_viirs_reads_the_same_crops_by_byte_range_as_from_disk(tmp_path, monkeypatch, camp):
+    """L1B-like granules (a chunk per scan): read through RangeFile, with the windows' chunks prefetched and the
+    geolocation scouted, the crops equal those read from local files, for a fraction of the files' bytes."""
+    from fah.sources.earthdata import RangeFile
+
+    monkeypatch.setenv("EARTHDATA_TOKEN", "tok")
+    mlat, mlon = np.meshgrid(np.linspace(44, 36, 128), np.linspace(-124.5, -118.5, 40), indexing="ij")
+    ilat, ilon = np.meshgrid(np.linspace(44, 36, 256), np.linspace(-124.5, -118.5, 80), indexing="ij")
+    files = {p: granule(tmp_path, p, s, la, lo, scan=k) for p, s, la, lo, k in
+             (("02IMG", (256, 80), ilat, ilon, 4), ("03IMG", (256, 80), ilat, ilon, 4),
+              ("02MOD", (128, 40), mlat, mlon, 2), ("03MOD", (128, 40), mlat, mlon, 2))}  # fmt: skip
+    entry = {"sat": "SNPP", "daynight": "Day", "start": "2018-11-10T20:48:00.000Z",
+             **{p: f"https://x/VNP{p}.A2018314.2048.002.nc" for p in files}}  # fmt: skip
+    key, fires = ("SNPP", "A2018314", "2048"), [(camp.fire_id, camp.region()), ("north", (-122, 43.2, -121, 43.9))]
+    monkeypatch.setattr(EarthdataClient, "open_remote", lambda self, url, token=None, **kw: open(
+        files[url.split("/VNP")[1][:5]], "rb"))  # fmt: skip
+    local = ViirsChannel.read_granule((key, entry, fires))
+    bucket, made = Bucket(files), []
+
+    def remote(self, url, token=None, **kw):
+        made.append(RangeFile(bucket, url, None, **kw))
+        return made[-1]
+
+    monkeypatch.setattr(EarthdataClient, "open_remote", remote)
+    ranged = ViirsChannel.read_granule((key, entry, fires))
+    assert (
+        local[3] is None and ranged[3] is None and sorted(ranged[1]) == sorted(local[1]) == sorted(f for f, _ in fires)
+    )
+    for fid, c in local[1].items():
+        r = ranged[1][fid]
+        assert (r["i_win"], r["m_win"]) == (c["i_win"], c["m_win"])
+        for grid in ("i", "m"):
+            assert sorted(r[grid]) == sorted(c[grid])
+            assert all(
+                (r[grid][k][0] == v[0]).all() and r[grid][k][1].keys() == v[1].keys() for k, v in c[grid].items()
+            )
+    lat_rows = made[[f.url for f in made].index(entry["03MOD"])]
+    assert ranged[2] < sum(Path(p).stat().st_size for p in files.values()) and lat_rows.requests > 1
+
+
+def test_viirs_scout_finds_the_windows_of_the_whole_swath(tmp_path):
+    """The geolocation read every SCOUT_STRIDE-th scan and then around the near ones gives every fire the window
+    the whole swath gives: in the middle, cut by the granule's first scan, at the swath edge where only a corner of
+    the region is seen, two fires far apart, and none for a region off the swath."""
+    h5py = pytest.importorskip("h5py")
+    rows, cols, per = 960, 120, 16  # 60 scans of 16 rows, 0.75 km apart; the track leans as over the US
+    r, c = np.meshgrid(np.arange(rows), np.arange(cols), indexing="ij")
+    lat, lon = 45 - r * 0.00675, -126 + c * 0.1 + r * 0.0011
+    p = tmp_path / "geo.nc"
+    with h5py.File(p, "w") as f:
+        for name, v in (("latitude", lat), ("longitude", lon)):
+            f.create_dataset(f"geolocation_data/{name}", data=v.astype("f4"), chunks=(per, cols), compression="gzip")
+    regions = [
+        BoundingBox(-121.6, 41.2, -121.0, 41.6).buffered(32),  # middle
+        BoundingBox(-119.0, 44.9, -118.5, 45.4).buffered(32),  # cut by the first scan
+        BoundingBox(-113.52, 41.12, -112.5, 42.0),  # past the east edge but for a corner, in 3 unscouted scans
+        BoundingBox(-110.0, 30.0, -109.0, 31.0).buffered(32),  # off the swath
+    ]
+    with h5py.File(p, "r") as f:
+        gl = f["geolocation_data"]
+        whole = (gl["latitude"][:], gl["longitude"][:])
+        for boxes in ([regions[0]], [regions[1]], [regions[2]], [regions[3]], [regions[0], regions[2]]):
+            slat, slon = ViirsChannel._geolocation(gl, None, boxes)
+            for b in boxes:
+                assert PixelWindow.of_points(slat, slon, b) == PixelWindow.of_points(*whole, b)
+            if boxes == [regions[0]]:
+                assert 0 < np.isfinite(slat[:, 0]).sum() < 0.6 * rows  # scans far from the fire never read
+    assert PixelWindow.of_points(*whole, regions[2]) is not None and PixelWindow.of_points(*whole, regions[3]) is None
+    edge = PixelWindow.of_points(*whole, regions[2])
+    assert edge.c0 == cols - 1 and edge.r1 - edge.r0 < 4 * per  # under 4 scans of the last column: no scout on it
+
+
 def test_viirs_granule_failures_are_notes_unless_all_fail(tmp_path, monkeypatch, camp):
     monkeypatch.setenv("EARTHDATA_TOKEN", "tok")
     keys = [("SNPP", "A2018314", "2048"), ("SNPP", "A2018315", "2030")]
@@ -345,7 +440,7 @@ def test_viirs_granule_failures_are_notes_unless_all_fail(tmp_path, monkeypatch,
         k: {"sat": "SNPP", "daynight": "Day", "start": k[1], "02IMG": f"https://x/{k[1]}", "03IMG": "y"} for k in keys
     }
 
-    def bad_open(self, url, token=None):
+    def bad_open(self, url, token=None, **kw):
         raise PermissionError("Earthdata Login refused the request")
 
     monkeypatch.setattr(EarthdataClient, "open_remote", bad_open)
