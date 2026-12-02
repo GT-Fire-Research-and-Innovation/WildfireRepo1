@@ -5,6 +5,7 @@ name matching."""
 from __future__ import annotations
 
 import json
+import threading
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
@@ -247,6 +248,56 @@ def test_range_spans_merge_near_ranges_and_cut_long_runs():
     assert RangeFile.spans(rs, gap=0, max_span=1 << 20) == [(0, 15), (100, 10)]
     assert RangeFile.spans(rs, gap=100, max_span=1 << 20) == [(0, 110)]
     assert RangeFile.spans(rs, gap=100, max_span=12) == [(0, 15), (100, 10)]  # closed at 12+, never inside a range
+
+
+class ExpiringSess:
+    """Earthdata Cloud whose first signed URL has expired by the time anything past the first block is read (403);
+    every redirect signs a new one."""
+
+    def __init__(self, data: bytes) -> None:
+        self.data, self.signed, self.refused, self.lock = data, 0, 0, threading.Lock()
+
+    def get(self, url, headers=None, allow_redirects=True, stream=False, timeout=None):
+        r = type("R", (), {"close": lambda s: None})()
+        r.status_code, r.headers, r.text, r.content = 403, {}, "Request has expired", b""
+        with self.lock:
+            if "nasa.gov" in url:
+                self.signed += 1
+                r.status_code = 307
+                r.headers = {"Location": f"https://bucket.s3.us-west-2.amazonaws.com/f.nc?sig={self.signed}"}
+                return r
+            if url.endswith("sig=1") and not headers["Range"].startswith("bytes=0-"):
+                self.refused += 1
+                return r
+        a, b = (int(x) for x in headers["Range"].split("=")[1].split("-"))
+        r.status_code, r.content = 206, self.data[a : b + 1]
+        r.headers = {"Content-Range": f"bytes {a}-{b}/{len(self.data)}"}
+        return r
+
+
+@pytest.mark.parametrize("threads", [0, 4], ids=["read", "prefetch"])
+def test_range_file_renews_an_expired_signed_url(threads):
+    """A link that expires after the file was opened is renewed and the read goes on, also when several prefetch
+    threads are refused at once. Run in a thread with a time limit: a lock taken twice would wait for ever."""
+    data = bytes(range(256)) * 400
+    s = ExpiringSess(data)
+    fo = RangeFile(s, "https://data.laadsdaac.earthdatacloud.nasa.gov/prod-lads/VNP02IMG/x.nc", "tok", block=4096)
+    fo.MERGE_GAP = 0
+    starts, out = [20000, 40000, 60000, 80000], {}
+
+    def work() -> None:
+        if threads:
+            fo.prefetch([(a, 100) for a in starts], threads)
+        for a in starts:
+            fo.seek(a)
+            out[a] = fo.read(100)
+
+    t = threading.Thread(target=work, daemon=True)
+    t.start()
+    t.join(10)
+    assert not t.is_alive(), "reading after the signed URL expired never returned"
+    assert out == {a: data[a : a + 100] for a in starts}
+    assert s.refused >= 1 and s.signed == 2  # renewed once, however many threads were refused
 
 
 def test_range_file_prefetch_serves_the_window_from_memory(tmp_path):

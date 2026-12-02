@@ -202,7 +202,8 @@ class RangeFile(io.RawIOBase):
         self._cache: OrderedDict[int, bytes] = OrderedDict()
         self._starts: list[int] = []  # prefetched segments, sorted by start
         self._segments: list[bytes] = []
-        self._lock = threading.Lock()  # prefetch threads share the counters and the signed URL
+        self._lock = threading.Lock()  # prefetch threads share the counters...
+        self._renewing = threading.Lock()  # ...and the signed URL (its own lock: _resolve counts under _lock)
         self._resolve()
 
     def _resolve(self) -> None:
@@ -261,7 +262,7 @@ class RangeFile(io.RawIOBase):
                 if r.status_code == 200:  # server ignored the range: cut it here
                     return r.content[a : b + 1]
                 if r.status_code == 403 and not resolved:  # signed URL expired
-                    with self._lock:
+                    with self._renewing:
                         if self.final == url:  # not already resolved again by another thread
                             self._resolve()
                     resolved = True
