@@ -37,6 +37,8 @@ class EarthdataClient:
         "(Generate Token). On Kaggle add it under Add-ons > Secrets."
     )
     NASA_HOSTS = (".earthdata.nasa.gov", ".earthdatacloud.nasa.gov", ".eosdis.nasa.gov")
+    OLD_HOST = "ladsweb.modaps.eosdis.nasa.gov"  # LAADS's former archive: answers a token with the login page
+    OLD_HOST_CLOUD = ("s3://prod-lads/", "https://data.laadsdaac.earthdatacloud.nasa.gov/prod-lads/")
 
     def __init__(self, session: requests.Session) -> None:
         self.session = session
@@ -86,6 +88,16 @@ class EarthdataClient:
 
     # ------------------------------------------------------------------------------------- search
 
+    @classmethod
+    def data_url(cls, related: Iterable[dict]) -> str | None:
+        """The download link of a CMR record. Some VIIRS records (geolocation of 2024-07-29 to 08-01) still list only
+        OLD_HOST; the file's s3:// link names its copy in Earthdata Cloud, which is used instead."""
+        urls = [x["URL"] for x in related if x.get("Type") == "GET DATA" and x["URL"].startswith("https://")]
+        current = [u for u in urls if urlparse(u).netloc != cls.OLD_HOST]
+        bucket, cloud = cls.OLD_HOST_CLOUD
+        s3 = [cloud + x["URL"].removeprefix(bucket) for x in related if x.get("URL", "").startswith(bucket)]
+        return next(iter(current or (urls and s3) or urls), None)
+
     def granules(
         self, short_name: str, t0: object, t1: object, box: BoundingBox, page_size: int = 500, tries: int = 5
     ) -> list[dict]:
@@ -114,23 +126,13 @@ class EarthdataClient:
             items = r.json().get("items", [])
             for it in items:
                 u = it["umm"]
-                urls = [
-                    x["URL"]
-                    for x in u.get("RelatedUrls", [])
-                    if x.get("Type") == "GET DATA" and x["URL"].startswith("https://")
-                ]
-                if not urls:
+                url = self.data_url(u.get("RelatedUrls", []))
+                if not url:
                     continue
                 te = (u.get("TemporalExtent") or {}).get("RangeDateTime") or {}
-                out.append(
-                    {
-                        "url": urls[0],
-                        "name": Path(urlparse(urls[0]).path).name,
-                        "start": te.get("BeginningDateTime"),
-                        "end": te.get("EndingDateTime"),
-                        "daynight": (u.get("DataGranule") or {}).get("DayNightFlag", ""),
-                    }
-                )
+                name, daynight = Path(urlparse(url).path).name, (u.get("DataGranule") or {}).get("DayNightFlag", "")
+                start, end = te.get("BeginningDateTime"), te.get("EndingDateTime")
+                out.append({"url": url, "name": name, "start": start, "end": end, "daynight": daynight})
             after = r.headers.get("CMR-Search-After")
             if not after or len(items) < page_size:
                 break
@@ -207,6 +209,23 @@ class RangeFile(io.RawIOBase):
         self._resolve()
 
     def _resolve(self) -> None:
+        """_follow(), retried on network errors, 429 and 5xx (the service that signs the links answers some 502s)."""
+        for attempt in range(self.tries):
+            try:
+                return self._follow()
+            except PermissionError:
+                raise
+            except (OSError, ValueError) as ex:  # requests' errors are OSError / ValueError
+                if attempt == self.tries - 1:
+                    raise RuntimeError(f"{self.url}: {self._brief(ex)} after {self.tries} tries") from None
+            time.sleep(3 * 2**attempt)
+
+    @staticmethod
+    def _brief(ex: Exception) -> str:
+        """An error in few words, without any URL's query (a signed link's is a credential)."""
+        return f"{type(ex).__name__}: {re.sub(r'[?][^ ]*', '', str(ex))[:120]}"
+
+    def _follow(self) -> None:
         """Follow the redirects to the final (signed) URL; its answer brings the first block, which holds the HDF5
         superblock and root group, so opening the file costs no extra round trip."""
         url = self.url
@@ -237,6 +256,8 @@ class RangeFile(io.RawIOBase):
                 self.size = int(r.headers["Content-Length"])
             elif r.status_code in (401, 403):
                 raise PermissionError(f"HTTP {r.status_code} for {self.url}: {EarthdataClient.TOKEN_HELP}")
+            elif r.status_code == 429 or r.status_code >= 500:
+                raise ConnectionError(f"HTTP {r.status_code}")  # retried by _resolve
             else:
                 raise RuntimeError(f"HTTP {r.status_code} for {self.url}")
             self.final = url
@@ -271,7 +292,7 @@ class RangeFile(io.RawIOBase):
                     raise RuntimeError(f"HTTP {r.status_code} for {self.url} bytes {a}-{b}: {r.text[:150]}")
                 err = f"HTTP {r.status_code}"
             except (OSError, ValueError) as ex:  # requests' errors are OSError / ValueError
-                err = f"{type(ex).__name__}: {str(ex)[:120]}"
+                err = self._brief(ex)
             if attempt == self.tries - 1:
                 raise RuntimeError(f"{self.url} bytes {a}-{b}: {err} after {self.tries} tries")
             time.sleep(3 * 2**attempt)

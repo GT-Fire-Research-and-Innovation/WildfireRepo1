@@ -4,9 +4,12 @@ from __future__ import annotations
 
 import contextlib
 import logging
+import shutil
 import time
 from datetime import datetime, timezone
 from pathlib import Path
+
+import pandas as pd
 
 from fah.channels.base import Channel
 from fah.channels.registry import ChannelRegistry
@@ -56,6 +59,7 @@ class ChannelRun:
     def __init__(self, settings: RunSettings, registry: ChannelRegistry | None = None) -> None:
         self.s = settings
         self.channel: Channel = (registry or ChannelRegistry()).get(settings.channel)
+        self._incomplete: set[str] = set()  # fires fetched again only for the parts they miss
 
     def execute(self) -> int:
         s, channel = self.s, self.channel
@@ -80,10 +84,16 @@ class ChannelRun:
         todo = [f for f in fires if f.fire_id not in done]
         if s.limit:
             todo = todo[: s.limit]
+        self._incomplete = self._parts_missing(manifest, fires)
         scope = todo if s.limit else fires  # the fires this run answers for: later passes look only here
-        log.info(f"channel {channel.name}: {len(done)} already done, {len(todo)} to do")
+        parts = sum(f.fire_id in self._incomplete for f in todo)
+        log.info(
+            f"channel {channel.name}: {len(done)} already done, {len(todo)} to do"
+            + (f" ({parts} of them only for the parts they miss)" if parts else "")
+        )
 
         ctx = RunContext(channel.name, work, deadline=deadline, threads=s.threads)
+        ctx.prior = lambda fire_id: self._prior_file(hub, fire_id, work)
         batch = BatchUploader(
             hub,
             channel.name,
@@ -172,6 +182,7 @@ class ChannelRun:
                 worked += r.status != Status.ERROR
                 batch.add(r.fire.ref(), r.status, ctx.stage_path(fid), r.sources, err, self.channel.labels(r.fire))
                 ctx.drop_stage(fid)
+                shutil.rmtree(ctx.work / "prior" / "fires" / fid, ignore_errors=True)
                 if r.trace and self.s.verbose:
                     log.info(Secrets.redact(r.trace))
                 log.info(
@@ -190,7 +201,24 @@ class ChannelRun:
         if since and len(manifest):
             manifest = manifest[manifest["fetched_utc"].astype(str) >= since]
         done = ChannelProgress.done_ids(manifest, self.channel, scope)
+        self._incomplete = self._parts_missing(manifest, scope)
         return [f for f in scope if f.fire_id not in done]
+
+    def _parts_missing(self, manifest: pd.DataFrame | None, fires: list[Fire]) -> set[str]:
+        """The fires to complete: 'ok' but for missing parts, for their current window, region and files."""
+        parts = ChannelProgress.incomplete_ids(manifest, self.channel)
+        return parts & {f.fire_id for f in fires} & ChannelProgress.current_ids(manifest, self.channel, fires)
+
+    def _prior_file(self, hub: HubRepo, fire_id: str, work: Path) -> Path | None:
+        """The channel's file the repo holds for a fire to complete; None: the fire is fetched whole."""
+        if fire_id not in self._incomplete or len(self.channel.expected_files or ()) != 1:
+            return None
+        [name] = self.channel.expected_files
+        try:
+            return Path(hub.download(f"fires/{fire_id}/{self.channel.name}/{name}", work / "prior"))
+        except Exception as ex:  # noqa: BLE001  (fetched whole instead)
+            log.warning(f"warning: {fire_id}: could not read its {name} in the repo: {Secrets.redact(str(ex))[:150]}")
+            return None
 
     def _report_gaps(self, hub: HubRepo, scope: list[Fire], since: str | None) -> None:
         """Log every fire of the run the channel missed (not done, or empty), with its name and its folder in the

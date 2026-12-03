@@ -12,6 +12,7 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 import pytest
+import requests
 
 from fah.core.geometry import BoundingBox, PixelWindow, SinusoidalGrid
 from fah.sources.arcgis import ArcGisClient
@@ -223,6 +224,56 @@ def test_range_file_reads_hdf5_through_a_signed_redirect(tmp_path):
     assert fo.fetched < p.stat().st_size and all(a is None for u, a in s.calls if "amazonaws" in u)
     with pytest.raises(PermissionError, match="EARTHDATA_TOKEN"):
         RangeFile(RangeSess(b"", login=True), "https://data.lpdaac.earthdatacloud.nasa.gov/x.h5", "tok")
+
+
+def test_granule_links_avoid_the_old_laads_archive():
+    """CMR lists some VIIRS files only at LAADS's former archive, which refuses the token; their s3:// link names the
+    copy in Earthdata Cloud."""
+    old = "https://ladsweb.modaps.eosdis.nasa.gov/archive/allData/5200/VNP03IMG/2024/211/VNP03IMG.A.nc"
+    cloud = "https://data.laadsdaac.earthdatacloud.nasa.gov/prod-lads/VNP03IMG/VNP03IMG.A.nc"
+    get = {"Type": "GET DATA", "URL": old}
+    s3 = {"Type": "GET DATA VIA DIRECT ACCESS", "URL": "s3://prod-lads/VNP03IMG/VNP03IMG.A.nc"}
+    other = {"Type": "GET DATA", "URL": "https://data.lpdaac.earthdatacloud.nasa.gov/x.h5"}
+    assert EarthdataClient.data_url([get, s3]) == cloud
+    assert EarthdataClient.data_url([get, s3, other]) == other["URL"]  # a current link is taken as it is
+    assert EarthdataClient.data_url([get]) == old and EarthdataClient.data_url([s3]) is None
+    assert EarthdataClient.data_url([]) is None
+
+
+class BusySess(RangeSess):
+    """The service that signs the links fails `busy` times (HTTP status, or an exception) before it works."""
+
+    def __init__(self, data: bytes, busy: list) -> None:
+        super().__init__(data)
+        self.busy = list(busy)
+
+    def get(self, url, **kw):
+        if "nasa.gov" in url and self.busy:
+            b = self.busy.pop(0)
+            if isinstance(b, Exception):
+                raise b
+            r = type("R", (), {"close": lambda s: None})()
+            r.status_code, r.headers, r.text, r.content = b, {}, "", b""
+            return r
+        return super().get(url, **kw)
+
+
+def test_range_file_opens_through_a_server_error(monkeypatch):
+    waits = []
+    monkeypatch.setattr("fah.sources.earthdata.time.sleep", waits.append)
+    url, data = "https://data.laadsdaac.earthdatacloud.nasa.gov/prod-lads/VNP02IMG/x.nc", bytes(range(256))
+    fo = RangeFile(BusySess(data, [502, requests.ConnectionError("reset"), 429]), url, "tok", block=64)
+    assert fo.size == 256 and fo.read(10) == data[:10] and waits == [3, 6, 12]
+    secret = requests.ConnectionError("Max retries exceeded with url: /f.nc?A-userid=me&Signature=abc (refused)")
+    for busy, want in (([502] * 5, "HTTP 502 after 5 tries"), ([secret] * 5, "refused")):
+        with pytest.raises(RuntimeError, match=want) as ex:
+            RangeFile(BusySess(data, busy), url, "tok", block=64)
+        assert "A-userid" not in str(ex.value) and "Signature" not in str(ex.value)
+    waits.clear()
+    for status in (401, 404):  # no use asking again
+        with pytest.raises((PermissionError, RuntimeError), match=str(status)):
+            RangeFile(BusySess(data, [status]), url, "tok", block=64)
+    assert waits == []
 
 
 def test_hdf5_ranges_are_the_chunks_a_window_touches(tmp_path):

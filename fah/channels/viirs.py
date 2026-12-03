@@ -4,10 +4,12 @@ from __future__ import annotations
 
 import logging
 import multiprocessing
+import re
 import time
 from collections.abc import Iterator
 from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor
 from contextlib import ExitStack
+from pathlib import Path
 
 import numpy as np
 import pandas as pd
@@ -33,8 +35,8 @@ class ViirsChannel(SharedDownloadChannel):
     itself (no regridding): I1-I5 at 375 m and M11 at 750 m as stored (scaled integers, quality flags, the I4 / I5
     brightness-temperature tables), with each pixel's latitude, longitude and sensor / solar zenith. Remote files are
     read by byte range (a fire's part of a 250 MB granule is a few MB); each granule is read once for every fire on
-    it. Pixels beyond the region + MASK_PAD_KM are blanked. Granules that fail are named in the manifest note; a fire
-    is an error only when all of them fail."""
+    it. Pixels beyond the region + MASK_PAD_KM are blanked. Granules that fail are counted in the manifest note and
+    fetched again by a later pass or run, added to the fire's file; a fire is an error only when all of them fail."""
 
     name = "viirs"
     time_dependent = True
@@ -53,11 +55,15 @@ class ViirsChannel(SharedDownloadChannel):
     PREFETCH_THREADS = 8  # range requests in flight per worker (requests pools 10 connections per host)
     SCOUT_STRIDE = 4  # scans: the geolocation is first read for every 4th scan (~48 km apart along track)...
     SCOUT_PAD_KM = 50.0  # ...and in full around those passing within this of a fire's region (2 scans: ~36 km)
+    FAILED = re.compile(r"\d+ granule\(s\) failed")  # how the note of a fire with granules missing begins
     BLOCK = 256 << 10  # block reads left after the prefetch (chunk-index nodes, headers): small, they are scattered
 
     def check_ready(self) -> None:
         EarthdataClient.token()
         self.require_module("h5py", "viirs reads HDF5 granules: pip install h5py")
+
+    def incomplete(self, note: str) -> bool:
+        return bool(self.FAILED.match(note))
 
     @classmethod
     def granules(cls, session: requests.Session, fire: Fire) -> dict[tuple[str, str, str], dict]:
@@ -80,7 +86,7 @@ class ViirsChannel(SharedDownloadChannel):
 
     def fetch(self, fires: list[Fire], ctx: RunContext) -> Iterator[FetchResult]:
         workers = max(1, min(ctx.threads, self.WORKERS))
-        t_start = time.time()
+        t_start, saving = time.time(), 0.0
 
         def pool(n: int):
             if self.POOL == "process":  # spawn: forking a process that runs threads can deadlock
@@ -89,9 +95,17 @@ class ViirsChannel(SharedDownloadChannel):
 
         def look(f: Fire) -> tuple:
             try:
-                return f, self.granules(ctx.session, f), None
+                grans = self.granules(ctx.session, f)
+                return f, grans, ctx.prior(f.fire_id) if grans else None, None
             except Exception as ex:  # noqa: BLE001  (this fire is an error; the others go on)
-                return f, None, Secrets.redact(f"CMR: {type(ex).__name__}: {ex}")
+                return f, None, None, Secrets.redact(f"CMR: {type(ex).__name__}: {ex}")
+
+        def result(f: Fire) -> FetchResult:
+            fid, bad = f.fire_id, failed[f.fire_id]
+            if files[fid].groups:
+                files[fid].finish(f.region(), self.MASK_PAD_KM)
+            status = "ok" if files[fid].groups else ("error" if bad else "empty")
+            return FetchResult(f, status, tuple(srcs[fid]), f"{len(bad)} granule(s) failed: {bad[0]}" if bad else "")
 
         for group in self.groups(fires, self.GROUP_SIZE):
             if ctx.expired():
@@ -99,17 +113,16 @@ class ViirsChannel(SharedDownloadChannel):
             need: dict[tuple, tuple[dict, list[Fire]]] = {}
             left, files, srcs, failed = {}, {}, {}, {}
             with ThreadPoolExecutor(8) as ex:
-                for f, grans, err in ex.map(look, group):
+                for f, grans, prior, err in ex.map(look, group):
                     if err or not grans:
                         yield FetchResult(f, "error" if err else "empty", (), err or "")
                         continue
                     fid = f.fire_id
-                    left[fid], files[fid], srcs[fid], failed[fid] = (
-                        len(grans),
-                        ViirsFile(ctx.stage_path(fid), fid),
-                        [],
-                        [],
-                    )
+                    files[fid], failed[fid] = ViirsFile(ctx.stage_path(fid), fid), []
+                    grans, srcs[fid] = self._resume(ctx, files[fid], prior, grans)
+                    left[fid] = len(grans)
+                    if not grans:
+                        yield result(f)
                     for k, e in grans.items():
                         need.setdefault(k, (e, []))[1].append(f)
             jobs = [
@@ -124,6 +137,7 @@ class ViirsChannel(SharedDownloadChannel):
                     got += nbytes
                     e, fs = need[key]
                     by_id = {f.fire_id: f for f in fs}
+                    t_save = time.time()
                     for fid, crop in crops.items():
                         ctx.stage(fid)
                         files[fid].add_granule(
@@ -134,27 +148,42 @@ class ViirsChannel(SharedDownloadChannel):
                             " | ".join(e[p] for p in self.PRODUCTS if p in e),
                         )
                         srcs[fid].append(e["02IMG"])
+                    saving += time.time() - t_save
                     for f in fs:
                         fid = f.fire_id
                         if err:
                             failed[fid].append(err)
                         left[fid] -= 1
                         if left[fid] == 0:
-                            note = f"{len(failed[fid])} granule(s) failed: {failed[fid][0]}" if failed[fid] else ""
-                            if files[fid].groups:
-                                files[fid].finish(f.region(), self.MASK_PAD_KM)
-                            status = "ok" if files[fid].groups else ("error" if failed[fid] else "empty")
-                            yield FetchResult(f, status, tuple(srcs[fid]), note)
+                            yield result(f)
                     if ctx.expired():
                         stopped = True
                         break
             if jobs:
-                log.info(f"  viirs: {got / 1e9:.2f} GB read in {(time.time() - t_start) / 60:.0f} min so far")
+                log.info(
+                    f"  viirs: {got / 1e9:.2f} GB read in {(time.time() - t_start) / 60:.0f} min so far "
+                    f"({saving / 60:.0f} min of it writing)"
+                )
             if stopped:
                 for fid, n in left.items():
                     if n > 0:
                         ctx.drop_stage(fid)
                 return
+
+    @staticmethod
+    def _resume(ctx: RunContext, file: ViirsFile, prior: Path | None, grans: dict) -> tuple[dict, list[str]]:
+        """(granules still to fetch, source URLs already in the file) of a fire whose viirs.nc in the repo, `prior`,
+        lacks some: what it holds is taken over. Everything is fetched when there is none or it cannot be read."""
+        if prior is None:
+            return grans, []
+        ctx.stage(file.fire_id)
+        try:
+            have = file.absorb(prior)
+        except Exception as ex:  # noqa: BLE001  (a damaged or older file: fetched whole)
+            log.warning(f"warning: {file.fire_id}: its viirs.nc cannot be taken over ({ex}): fetching all of it")
+            file.part.unlink(missing_ok=True)
+            return grans, []
+        return {k: e for k, e in grans.items() if file.group_name(k, e) not in have}, list(have.values())
 
     @classmethod
     def read_granule(cls, job: tuple) -> tuple:

@@ -39,6 +39,10 @@ class Channel(ABC):
         """None when the source covers this fire, else why not (recorded as status n/a)."""
         return None
 
+    def incomplete(self, note: str) -> bool:
+        """Whether the note of an 'ok' row says that parts of the fire could not be fetched (they are tried again)."""
+        return False
+
     def check_ready(self) -> None:  # noqa: B027  (optional hook: most channels need nothing)
         """Raise ChannelUnavailable when a key, tool or package this channel needs is missing."""
 

@@ -203,3 +203,64 @@ def test_missed_fires_name_why_they_are_not_done(camp, channels):
     got = [(f.fire_id, st, note) for f, st, note in ChannelProgress.gaps(m, hrrr, [a, b, c, d])]
     assert got == [("A", "outdated", ""), ("B", "error", "HTTP 400 Exceeding allowed transaction limit."),
                    ("D", "not fetched", ""), ("C", "empty", "")]  # fmt: skip
+
+
+class PartsChannel(Channel):
+    """Writes x.txt; the first `misses` fetches of fire B leave a part out. prior: what it was given to complete."""
+
+    name = "flaky"
+    region_cut = False
+    required_files = frozenset({"x.txt"})
+
+    def __init__(self, misses: int) -> None:
+        self.misses, self.calls, self.prior = misses, [], []
+
+    def incomplete(self, note: str) -> bool:
+        return note.startswith("1 part failed")
+
+    def fetch(self, fires, ctx):
+        for f in fires:
+            self.calls.append(f.fire_id)
+            p = ctx.prior(f.fire_id)
+            self.prior.append(p and Path(p).read_text())
+            self.misses -= (bad := f.fire_id == "B" and self.misses > 0)
+            (ctx.stage(f.fire_id) / "x.txt").write_text("half" if bad else "all")
+            yield FetchResult(f, Status.OK, ("https://example.org/x",), "1 part failed: 502" if bad else "")
+
+
+def age(hub: FakeHub, day: int) -> None:
+    """Date the newest manifest back (runs within one second would share its name and its rows' time)."""
+    for p in (hub.root / "manifest" / "flaky").glob("flaky-*.csv"):
+        pd.read_csv(p, dtype=str).assign(fetched_utc=f"2026-11-{day:02d}").to_csv(
+            p.with_name(f"{day}.csv"), index=False
+        )
+        p.unlink()
+
+
+def test_an_ok_fire_with_parts_missing_is_completed_from_what_the_repo_holds(tmp_path, repo, caplog):
+    ch = PartsChannel(misses=1)
+    assert run(tmp_path, ch, max_hours=None) == ExitCode.OK
+    age(repo, 1)
+    caplog.set_level("INFO")
+    assert run(tmp_path, ch, max_hours=None) == ExitCode.OK  # the next run: B alone, with its file
+    assert ch.calls == [*"ABCDEF", "B"] and ch.prior == [None] * 6 + ["half"]
+    assert "5 already done, 1 to do (1 of them only for the parts they miss)" in caplog.text
+    assert (repo.root / "fires" / "B" / "flaky" / "x.txt").read_text() == "all"
+    age(repo, 2)
+    assert run(tmp_path, ch, max_hours=None) == ExitCode.OK
+    assert len(ch.calls) == 7
+
+
+def test_missing_parts_are_given_up_after_three_tries_and_for_huge_files(tmp_path, repo, camp):
+    ch = PartsChannel(misses=99)
+    assert run(tmp_path, ch) == ExitCode.OK  # passes of one run count too
+    assert ch.calls == [*"ABCDEF", "B", "B"]
+    m = ManifestBook.read(repo, "flaky")
+    fires = [camp.replace(fire_id=k) for k in "AB"]
+    one = m[(m.fire_id == "B")].sort_values("fetched_utc").head(1)
+    assert ChannelProgress.incomplete_ids(one, ch) == {"B"} and ChannelProgress.done_ids(one, ch, fires) == set()
+    assert [g[:2] for g in ChannelProgress.gaps(one, ch, fires[1:])] == [(fires[1], "incomplete")]
+    huge = one.assign(bytes=str(21_000_000_000))
+    assert ChannelProgress.incomplete_ids(huge, ch) == set() and ChannelProgress.done_ids(huge, ch, fires) == {"B"}
+    other = pd.concat([one.assign(window="w1"), one.assign(window="w2"), one.assign(window="w3")], ignore_index=True)
+    assert ChannelProgress.incomplete_ids(other, ch) == {"B"}  # tries for other windows do not count

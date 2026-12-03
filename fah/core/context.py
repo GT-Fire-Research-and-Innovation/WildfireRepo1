@@ -37,6 +37,7 @@ class RunContext:
             session = requests.Session()
             session.headers["User-Agent"] = self.USER_AGENT
         self.session = session
+        self.prior: Callable[[str], Path | None] = lambda fire_id: None  # what the repo holds of an incomplete fire
         self._memo: dict[object, object] = {}
         self._last_call = 0.0
 

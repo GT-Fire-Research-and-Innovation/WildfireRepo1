@@ -18,14 +18,21 @@ class ViirsFile:
     half-written viirs.nc. Each granule is a group (<SAT>_<YYYY-MM-DD>T<HHMM>_<day|night>) with the I grid
     (iy, ix) and M grid (my, mx) as cut from the swath; look-up tables are stored once in /luts and a group's
     attribute named after a table gives its path. A crop is {"i_win", "m_win", "glob", "i": {name: (array,
-    attrs)}, "m": {...}} as the channel reads it."""
+    attrs)}, "m": {...}} as the channel reads it.
+
+    Granules are queued and written several at a time: opening the file reads the metadata of every group in it, so
+    one open per granule makes the writing grow with the square of their number (300 granules: 3 min of CPU instead
+    of 13 s). The file is closed between writes because netCDF keeps what it wrote in memory until then."""
 
     NAME = "viirs.nc"
+    QUEUE_GRANULES, QUEUE_BYTES = 32, 128 << 20  # written when either is reached (a fire's share of the memory)
 
     def __init__(self, stage_dir: Path, fire_id: str) -> None:
         self.part = Path(stage_dir) / (self.NAME + ".part")
         self.fire_id = fire_id
         self.groups: list[str] = []
+        self._queue: list[tuple] = []
+        self._queued = 0  # bytes
 
     @staticmethod
     def group_name(key: tuple[str, str, str], entry: Mapping) -> str:
@@ -42,63 +49,102 @@ class ViirsFile:
         bounds: BoundingBox | None = None,
         sources: str = "",
     ) -> str:
-        """Add one granule's crop as its own group. Values as stored in the source; with bounds, pixels outside
-        them are blanked to the source's _FillValue. -> the group's name."""
+        """Add one granule's crop as its own group (queued: on disk after flush() or finish()). Values as stored in
+        the source; with bounds, pixels outside them are blanked to the source's _FillValue. -> the group's name."""
+        name = self.group_name(key, entry)
+        if name in self.groups:
+            return name
+        self.groups.append(name)
+        self._queue.append((name, key, entry, crop, bounds, sources))
+        self._queued += sum(arr.nbytes for grid in "im" for arr, _ in (crop.get(grid) or {}).values())
+        if len(self._queue) >= self.QUEUE_GRANULES or self._queued >= self.QUEUE_BYTES:
+            self.flush()
+        return name
+
+    def flush(self) -> None:
+        """Write the queued granules."""
         import netCDF4
 
-        name = self.group_name(key, entry)
+        if self._queue:
+            with netCDF4.Dataset(self.part, "a" if self.part.exists() else "w") as ds:
+                for granule in self._queue:
+                    self._write(ds, *granule)
+        self._queue, self._queued = [], 0
+
+    def _write(self, ds, name: str, key: tuple, entry: Mapping, crop: dict, bounds, sources: str) -> None:
         blanked = self._blank_outside(crop, bounds) if bounds else {}
-        with netCDF4.Dataset(self.part, "a" if self.part.exists() else "w") as ds:
-            if name in ds.groups:
-                return name
-            luts = ds.groups.get("luts") or ds.createGroup("luts")
-            g = ds.createGroup(name)
-            at = {
-                "title": f"VIIRS {key[0]} L1B granule {key[1]}.{key[2]} cropped to {self.fire_id}",
-                "fire_id": self.fire_id,
-                "satellite": key[0],
-                "day_night": entry.get("daynight") or "",
-                "granule_start": entry.get("start") or "",
-                "i_window_rows_cols": crop["i_win"].label(),
-                "sources": sources,
-            }
-            if crop.get("m_win"):
-                at["m_window_rows_cols"] = crop["m_win"].label()
-            if bounds:
-                at["blanked_outside_lonlat"] = ",".join(f"{b:.5f}" for b in bounds)
-                at.update({f"blanked_pixels_{k}": v for k, v in blanked.items()})
-            g.setncatts({**{f"source_{k}": v for k, v in crop["glob"].items()}, **at})
-            for grid, dims in (("i", ("iy", "ix")), ("m", ("my", "mx"))):
-                if not crop.get(grid):
+        luts = ds.groups.get("luts") or ds.createGroup("luts")
+        g = ds.createGroup(name)
+        at = {
+            "title": f"VIIRS {key[0]} L1B granule {key[1]}.{key[2]} cropped to {self.fire_id}",
+            "fire_id": self.fire_id,
+            "satellite": key[0],
+            "day_night": entry.get("daynight") or "",
+            "granule_start": entry.get("start") or "",
+            "i_window_rows_cols": crop["i_win"].label(),
+            "sources": sources,
+        }
+        if crop.get("m_win"):
+            at["m_window_rows_cols"] = crop["m_win"].label()
+        if bounds:
+            at["blanked_outside_lonlat"] = ",".join(f"{b:.5f}" for b in bounds)
+            at.update({f"blanked_pixels_{k}": v for k, v in blanked.items()})
+        g.setncatts({**{f"source_{k}": v for k, v in crop["glob"].items()}, **at})
+        for grid, dims in (("i", ("iy", "ix")), ("m", ("my", "mx"))):
+            if not crop.get(grid):
+                continue
+            made = False
+            for vname, (arr, attrs) in crop[grid].items():
+                if arr.ndim == 1:
+                    g.setncattr(vname, self._lut(luts, vname, arr, attrs))
                     continue
-                made = False
-                for vname, (arr, attrs) in crop[grid].items():
-                    if arr.ndim == 1:
-                        g.setncattr(vname, self._lut(luts, vname, arr, attrs))
-                        continue
-                    if not made:
-                        g.createDimension(dims[0], arr.shape[0])
-                        g.createDimension(dims[1], arr.shape[1])
-                        made = True
-                    v = g.createVariable(
-                        vname,
-                        arr.dtype,
-                        dims,
-                        zlib=True,
-                        complevel=4,
-                        fill_value=NetcdfAttrs.fill_value(attrs, arr.dtype),
-                    )
+                if not made:
+                    g.createDimension(dims[0], arr.shape[0])
+                    g.createDimension(dims[1], arr.shape[1])
+                    made = True
+                v = g.createVariable(
+                    vname,
+                    arr.dtype,
+                    dims,
+                    zlib=True,
+                    complevel=4,
+                    fill_value=NetcdfAttrs.fill_value(attrs, arr.dtype),
+                )
+                v.set_auto_maskandscale(False)
+                v.setncatts(NetcdfAttrs.clean(attrs))
+                v[:] = arr
+
+    def absorb(self, path: Path) -> dict[str, str]:
+        """Start this file with the granules of a finished viirs.nc (values and attributes as they are), so only the
+        ones it lacks are fetched. -> {group name: its first source URL}."""
+        import netCDF4
+
+        out: dict[str, str] = {}
+        with netCDF4.Dataset(path) as src, netCDF4.Dataset(self.part, "w") as ds:
+            for name, old in src.groups.items():
+                new = ds.createGroup(name)
+                new.setncatts({k: old.getncattr(k) for k in old.ncattrs()})
+                for dim, d in old.dimensions.items():
+                    new.createDimension(dim, len(d))
+                for vname, o in old.variables.items():
+                    o.set_auto_maskandscale(False)
+                    at = {k: o.getncattr(k) for k in o.ncattrs()}
+                    fill = at.pop("_FillValue", None)
+                    v = new.createVariable(vname, o.dtype, o.dimensions, zlib=True, complevel=4, fill_value=fill)
                     v.set_auto_maskandscale(False)
-                    v.setncatts(NetcdfAttrs.clean(attrs))
-                    v[:] = arr
-        self.groups.append(name)
-        return name
+                    v.setncatts(at)
+                    v[:] = o[:]
+                if name != "luts":
+                    out[name] = str(getattr(old, "sources", "")).split(" | ")[0]
+        self.groups += out
+        return out
 
     def finish(self, region: BoundingBox, pad_km: float) -> Path:
         """Index the granule groups in time order (root variables granule, granule_start, satellite, day_night)
         and rename the file to viirs.nc."""
         import netCDF4
 
+        self.flush()
         with netCDF4.Dataset(self.part, "a") as ds:
             gs = ds.groups
             names = sorted((k for k in gs if k != "luts"), key=lambda k: (str(getattr(gs[k], "granule_start", "")), k))

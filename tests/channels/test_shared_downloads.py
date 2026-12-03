@@ -21,6 +21,7 @@ from fah.sources.earthdata import EarthdataClient
 from fah.sources.gfs import EarthEngineGfs
 from fah.sources.goes import GoesArchive
 from fah.sources.hrrr import HrrrArchive
+from fah.storage.viirs_file import ViirsFile
 
 # ------------------------------------------------------------------------------------- goes
 
@@ -448,3 +449,108 @@ def test_viirs_granule_failures_are_notes_unless_all_fail(tmp_path, monkeypatch,
     monkeypatch.setattr(ViirsChannel, "POOL", "thread")
     [r] = list(ViirsChannel().fetch([camp], RunContext("viirs", tmp_path, threads=2)))
     assert r.status == "error" and "2 granule(s) failed" in r.error and "Earthdata Login refused" in r.error
+
+
+def contents(path: Path) -> dict:
+    """{group: (attributes, {variable: (attributes, dtype, values)})} of a viirs.nc, raw values."""
+    import netCDF4
+
+    with netCDF4.Dataset(path) as ds:
+        out = {}
+        for name, g in [("/", ds), *ds.groups.items()]:
+            vs = {}
+            for v in g.variables.values():
+                v.set_auto_maskandscale(False)
+                vs[v.name] = ({k: str(v.getncattr(k)) for k in v.ncattrs()}, str(v.dtype), v[:].tolist())
+            out[name] = ({k: str(g.getncattr(k)) for k in g.ncattrs()}, vs)
+        return out
+
+
+@pytest.fixture
+def three_passes(tmp_path, monkeypatch, camp):
+    """Three granules over the Camp Fire; a granule whose hour is in the returned set cannot be opened."""
+    pytest.importorskip("netCDF4")
+    monkeypatch.setenv("EARTHDATA_TOKEN", "tok")
+    lat, lon = np.meshgrid(np.linspace(41, 39, 64), np.linspace(-122.5, -120.5, 80), indexing="ij")
+    files = {p: granule(tmp_path, p, (64, 80), lat, lon) for p in ("02IMG", "03IMG")}
+    grans, down, opened = {}, set(), []
+    for day, hhmm, flag in (("314", "0930", "Night"), ("314", "2048", "Day"), ("315", "2030", "Day")):
+        grans[("SNPP", f"A2018{day}", hhmm)] = {
+            "sat": "SNPP", "daynight": flag, "start": f"2018-{day}T{hhmm}",
+            **{p: f"https://x/VNP{p}.A2018{day}.{hhmm}.002.nc" for p in files}}  # fmt: skip
+
+    def remote(self, url, token=None, **kw):
+        opened.append(url.split(".")[2])
+        if opened[-1] in down:
+            raise RuntimeError("HTTP 502")
+        return open(files[url.split("/VNP")[1][:5]], "rb")
+
+    monkeypatch.setattr(EarthdataClient, "open_remote", remote)
+    monkeypatch.setattr(ViirsChannel, "granules", classmethod(lambda cls, s, f: dict(grans)))
+    monkeypatch.setattr(ViirsChannel, "POOL", "thread")
+    return grans, down, opened
+
+
+@pytest.mark.parametrize("queue", [1, 2, 32])
+def test_viirs_file_is_the_same_however_many_granules_are_written_at_a_time(
+    tmp_path, monkeypatch, camp, three_passes, queue
+):
+    """Granules are queued so the file is opened once per QUEUE_GRANULES, not once per granule."""
+    import netCDF4
+
+    def fetch(work: Path, n: int) -> tuple[dict, int]:
+        opens, real = [], netCDF4.Dataset
+        monkeypatch.setattr(ViirsFile, "QUEUE_GRANULES", n)
+        monkeypatch.setattr(netCDF4, "Dataset", lambda *a, **k: opens.append(a) or real(*a, **k))
+        [r] = list(ViirsChannel().fetch([camp], RunContext("viirs", work, threads=2)))
+        monkeypatch.setattr(netCDF4, "Dataset", real)
+        assert r.status == "ok" and not r.error
+        return contents(work / "stage" / camp.fire_id / "viirs" / "viirs.nc"), len(opens)
+
+    one_by_one, _ = fetch(tmp_path / "a", 1)
+    got, opens = fetch(tmp_path / "b", queue)
+    assert got == one_by_one and len(got) == 5  # root, luts, three granules
+    assert opens == {1: 3, 2: 2, 32: 1}[queue] + 1  # the writes, and the index
+
+
+def test_viirs_file_queue_is_written_early_when_it_holds_much_data(tmp_path, monkeypatch, camp, three_passes):
+    monkeypatch.setattr(ViirsFile, "QUEUE_BYTES", 1)
+    flushed, real = [], ViirsFile.flush
+    monkeypatch.setattr(ViirsFile, "flush", lambda self: flushed.append(len(self._queue)) or real(self))
+    [r] = list(ViirsChannel().fetch([camp], RunContext("viirs", tmp_path, threads=2)))
+    assert r.status == "ok" and flushed == [1, 1, 1, 0]
+
+
+def test_viirs_fetches_only_the_granules_a_fire_misses(tmp_path, camp, three_passes):
+    grans, down, opened = three_passes
+    [whole] = list(ViirsChannel().fetch([camp], RunContext("viirs", tmp_path / "whole", threads=2)))
+    want = contents(tmp_path / "whole" / "stage" / camp.fire_id / "viirs" / "viirs.nc")
+
+    down.add("2048")
+    [r] = list(ViirsChannel().fetch([camp], RunContext("viirs", tmp_path / "one", threads=2)))
+    assert r.status == "ok" and r.error.startswith("1 granule(s) failed") and ViirsChannel().incomplete(r.error)
+    part = tmp_path / "one" / "stage" / camp.fire_id / "viirs" / "viirs.nc"
+    assert len(contents(part)) == 4
+
+    down.clear(), opened.clear()
+    ctx = RunContext("viirs", tmp_path / "two", threads=2)
+    ctx.prior = {camp.fire_id: part}.get
+    [r] = list(ViirsChannel().fetch([camp], ctx))
+    assert r.status == "ok" and r.error == "" and set(opened) == {"2048"}
+    assert sorted(r.sources) == sorted(whole.sources)
+    got = contents(tmp_path / "two" / "stage" / camp.fire_id / "viirs" / "viirs.nc")
+    assert got == want  # as if it had been fetched whole
+
+    opened.clear()  # nothing left to fetch: finished from what the file holds
+    ctx = RunContext("viirs", tmp_path / "three", threads=2)
+    ctx.prior = {camp.fire_id: tmp_path / "two" / "stage" / camp.fire_id / "viirs" / "viirs.nc"}.get
+    [r] = list(ViirsChannel().fetch([camp], ctx))
+    assert r.status == "ok" and opened == [] and contents(ctx.stage_path(camp.fire_id) / "viirs.nc") == want
+
+    bad = tmp_path / "bad.nc"  # a damaged file: everything is fetched
+    bad.write_bytes(b"not netCDF")
+    ctx = RunContext("viirs", tmp_path / "four", threads=2)
+    ctx.prior = {camp.fire_id: bad}.get
+    [r] = list(ViirsChannel().fetch([camp], ctx))
+    assert r.status == "ok" and set(opened) == {"0930", "2048", "2030"}
+    assert contents(ctx.stage_path(camp.fire_id) / "viirs.nc") == want
