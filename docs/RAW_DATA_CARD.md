@@ -63,6 +63,7 @@ perimeters name. Fires of 2018–2019 can be in both archives (`archive` = `both
 
 | gate | rule |
 |---|---|
+| identified | it has an IRWIN id, a name or a unique fire id (records with none of them all share one key, whatever fire they belong to) |
 | wildfire | NIFS / ODA `FeatureCategory` is a wildfire perimeter; WFIGS `IncidentTypeCategory` is not RX (prescribed fire) |
 | region | a wildfire record's centroid lies in the continental US (-125, 24, -66, 50) |
 | years | the last perimeter of its main run falls in 2014–2025 |

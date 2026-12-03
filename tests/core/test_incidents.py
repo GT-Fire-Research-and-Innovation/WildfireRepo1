@@ -120,6 +120,27 @@ def test_each_gate_gives_its_reason():
     assert good["fire_id"] == IncidentKey.fire_id(key(1))
 
 
+def test_records_with_no_name_and_no_id_are_not_a_fire():
+    """They all share one key, whatever fire they belong to; a name or an id alone is enough to be one."""
+    d3, size = ["2022-08-01", "2022-08-02", "2022-08-03"], [1500, 2000, 2500]
+    rows = (
+        perimeters(None, None, d3, size)
+        + perimeters("", "  ", d3, size, _cx=-112.0, _cy=33.5)
+        + perimeters(None, "Named", d3, size)
+        + perimeters(None, None, d3, size, uniquefireidentifier="2022-AZTNF-000123")
+        + perimeters(irwin(1), None, d3, size)
+    )
+    gates = CatalogGates()
+    why = gates.evaluate(gates.records(pd.DataFrame(rows))).set_index("incident")["reason"].to_dict()
+    assert why == {
+        IncidentKey.UNIDENTIFIED: "no incident name or id",
+        "name:named|": "",
+        "name:|2022-AZTNF-000123": "",
+        key(1): "",
+    }
+    assert IncidentKey.fire_id(IncidentKey.UNIDENTIFIED) == "F91074665ee"
+
+
 def test_main_run_is_the_longest_stretch_without_a_long_gap():
     rows = perimeters(irwin(1), "Two Starts", ["2022-07-01", "2022-07-02", "2022-07-03", "2022-07-04",
                                                "2022-08-20", "2022-08-21", "2022-08-22"], [1500] * 7)  # fmt: skip

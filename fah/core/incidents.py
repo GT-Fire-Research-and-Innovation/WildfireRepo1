@@ -25,7 +25,10 @@ from fah.core.geometry import BoundingBox
 class IncidentKey:
     """The incident key and fire id of the earlier catalog, kept verbatim so existing fire folders keep their ids.
     An IRWIN id is stripped of braces and spaces only (a few keys keep trailing junk such as '}\\n'); without one, the
-    key is 'name:<lower-case name>|<unique fire id>'."""
+    key is 'name:<lower-case name>|<unique fire id>'. Records with neither all share the key UNIDENTIFIED, whatever
+    fire they belong to (12,057 records on 1,522 days in the 2014-2025 archives), so it is never a fire itself."""
+
+    UNIDENTIFIED = "name:|"
 
     @staticmethod
     def of(irwin: object, name: object, unique_id: object) -> str:
@@ -194,7 +197,8 @@ class CatalogGates:
         out["in_region"] = usable[usable["wildfire"] & inside].groupby("key").size().reindex(out.index).fillna(0) > 0
         out["type"] = [incident_types.get(IncidentKey.irwin_uuid(k) or "") for k in out.index]
         out["reason"] = ""
-        rules = [(out["wildfire_records"] == 0, "not a wildfire perimeter"),
+        rules = [(out.index == IncidentKey.UNIDENTIFIED, "no incident name or id"),
+                 (out["wildfire_records"] == 0, "not a wildfire perimeter"),
                  (out["type"] == "RX", "prescribed fire (WFIGS incident type)"),
                  (~out["in_region"], "outside the continental US"),
                  (out["all_days"].isna(), "only hand-sketched or modeled perimeters"),
