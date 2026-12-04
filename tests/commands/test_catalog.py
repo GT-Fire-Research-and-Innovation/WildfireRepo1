@@ -78,3 +78,36 @@ def test_build_without_a_scan_says_so(tmp_path):
     s = RunSettings(work=tmp_path, dry_run=True, catalog="build")
     with pytest.raises(RuntimeError, match="run --catalog scan first"):
         CatalogBuilder(s).execute()
+
+
+def test_problems_lists_the_fire_an_impossible_size_let_in(tmp_path):
+    """--catalog problems over the local copy: the raw records show the fire's real size is under the gate."""
+    from fah.commands.problems import ProblemsReport
+    from fah.core.incidents import IncidentKey
+
+    cat = tmp_path / "w" / "catalog_repo" / "catalog"
+    (cat / "raw" / "perimeters").mkdir(parents=True)
+    irwin = "{12345678-AAAA-BBBB-CCCC-1234567890AB}"
+    days = ["2018-08-01", "2018-08-02", "2018-08-03"]
+    pd.DataFrame(nifs_rows(irwin, "Tiny", days, [9000.0, 2.0, 3.0], -116.0)).to_parquet(
+        cat / "raw" / "perimeters" / "2018_nifs_ODA_2018.parquet", index=False
+    )
+    fid = IncidentKey.fire_id(IncidentKey.of(irwin, "Tiny", None))
+    pd.DataFrame([{"fire_id": fid, "incident": irwin.strip("{}"), "name": "Tiny", "archive": "nifs", "year": 2018,
+                   "first": "2018-08-01T18:00:00+00:00", "last": "2018-08-03T18:00:00+00:00", "max_gis_acres": 9000.0,
+                   "west": -116.05, "south": 39.6, "east": -116.0, "north": 39.62, "layers": "ODA 2018",
+                   "all_records": 3}]).to_csv(cat / "fires.csv", index=False)  # fmt: skip
+    s = RunSettings(
+        work=tmp_path / "w", dry_run=True, catalog="problems", problems=("impossible_acres", "under_min_acres")
+    )
+    assert ProblemsReport(s).execute() == 0
+    out = pd.read_csv(cat / "problems.csv")
+    assert out["problem"].tolist() == ["impossible_acres", "under_min_acres"] and set(out["fire_id"]) == {fid}
+    assert out.iloc[1]["value"] == 3.0  # the largest record that fits its ~2,350-acre box
+
+
+def test_problems_without_a_catalog_says_so(tmp_path):
+    from fah.commands.problems import ProblemsReport
+
+    with pytest.raises(FileNotFoundError, match="run --catalog build first"):
+        ProblemsReport(RunSettings(work=tmp_path, dry_run=True, catalog="problems")).execute()

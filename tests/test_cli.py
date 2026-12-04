@@ -10,7 +10,7 @@ from fah.__main__ import main
 from fah.hub.repo import HubRepo
 
 FLAGS = ["--channel", "--status", "--check", "--links", "--links-chunk", "--extents", "--repack", "--extents-file",
-         "--local-manifests", "--hf-repo", "--work", "--archive", "--catalog-file", "--catalog", "--years",
+         "--local-manifests", "--hf-repo", "--work", "--archive", "--catalog-file", "--catalog", "--problems", "--years",
          "--min-acres", "--min-days", "--partial-windows", "--ids", "--limit", "--batch-gb",
          "--batch-fires", "--min-free-gb", "--max-hours", "--threads", "--private", "--redo", "--dry-run", "--keep",
          "--keep-cache", "--max-errors-in-row", "--verbose"]  # fmt: skip
@@ -58,3 +58,9 @@ def test_catalog_needs_a_target_repo_or_dry_run(capsys):
     with pytest.raises(SystemExit) as e:
         main(["--catalog", "build"])
     assert e.value.code == 2 and "--catalog needs --hf-repo" in capsys.readouterr().err
+
+
+def test_an_unknown_problem_check_is_a_usage_error(capsys):
+    with pytest.raises(SystemExit) as e:
+        main(["--catalog", "problems", "--dry-run", "--problems", "same_area,nope"])
+    assert e.value.code == 2 and "unknown checks ['nope']" in capsys.readouterr().err

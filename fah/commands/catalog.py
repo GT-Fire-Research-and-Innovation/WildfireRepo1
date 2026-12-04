@@ -153,9 +153,18 @@ class CatalogBuilder:
                 (stage / "catalog" / name).write_bytes((out / name).read_bytes())
             self.hub.upload_folder(stage, f"Fire catalog: {len(fires)} fires from {len(report)} incidents")
 
+    def main_runs(self) -> tuple[pd.DataFrame, dict[str, list]]:
+        """The gates' perimeter records of the raw tables, and each fire's main run (record index labels) by fire id.
+        WFIGS incident types are not read: they decide which incidents are fires, not the runs."""
+        records = self.gates.records(self._evaluation_frame())
+        report = self.gates.evaluate(records)
+        report = report[report["_run_index"].notna()]
+        return records, dict(zip(report["fire_id"], report["_run_index"], strict=True))
+
     def _raw_paths(self, kind: str) -> list[str]:
+        """Raw tables of the local copy and, with --hf-repo (read even with --dry-run), of the repo."""
         local = sorted(str(p.relative_to(self.root)) for p in (self.root / self.RAW / kind).glob("*.parquet"))
-        remote = [p for p in self.hub.files(f"{self.RAW}/{kind}") if p.endswith(".parquet")] if self.uploads else []
+        remote = [p for p in self.hub.files(f"{self.RAW}/{kind}") if p.endswith(".parquet")] if self.s.hf_repo else []
         return sorted(set(local) | set(remote))
 
     def _table(self, path: str, columns: set[str] | None = None) -> pd.DataFrame:

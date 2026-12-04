@@ -3,6 +3,7 @@ Pull the upstream raw data of every fire, one channel at a time, into a Hugging 
 Built for Kaggle (notebooks/kaggle_data_grab.ipynb) but runs anywhere with internet access.
 
   python -m fah --catalog all --hf-repo you/wildfire-raw-2014-2025              # the fire list (first)
+  python -m fah --catalog problems --hf-repo you/wildfire-raw-2014-2025         # catalog/problems.csv
   python -m fah --channel firms --hf-repo you/wildfire-raw-2014-2025 --work /tmp/raw
   python -m fah --channel goes  --hf-repo you/wildfire-raw-2014-2025 --max-hours 11.5
   python -m fah --status --hf-repo you/wildfire-raw-2014-2025
@@ -48,6 +49,7 @@ Target repo layout
   README.md                          dataset card (docs/RAW_DATA_CARD.md)
   catalog/fires.csv                  --catalog build: the fires (gated incidents), one row each
   catalog/incidents.csv, gates.json  --catalog build: every incident with its gate values; the gate settings
+  catalog/problems.csv               --catalog problems: fires with a known problem, one row per fire and problem
   catalog/raw/perimeters, incidents  --catalog scan: every perimeter record and WFIGS incident, as served
   catalog/raw_index.csv              --links: one row per fire and channel (status, files, bytes)
   catalog/fire_extents.csv           --extents: each fire's time window, ignition point and region
@@ -73,11 +75,13 @@ from fah.commands.catalog import CatalogBuilder
 from fah.commands.check import SetupCheck
 from fah.commands.extents import ExtentsBuilder
 from fah.commands.links import LinksBuilder
+from fah.commands.problems import ProblemsReport
 from fah.commands.repack import Repacker
 from fah.commands.run import ChannelRun
 from fah.commands.settings import RunSettings
 from fah.commands.status import StatusReport
 from fah.core.errors import ChannelUnavailable, ExitCode, SetupError
+from fah.core.problems import ProblemFinder
 from fah.hub.catalog import FireCatalog
 
 
@@ -133,8 +137,13 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--catalog-file", help="read the fire list from this local fires.csv instead of --hf-repo's")
     ap.add_argument(
         "--catalog",
-        choices=["scan", "build", "all"],
-        help="crawl the NIFC databases (scan) and / or write catalog/fires.csv from them (build)",
+        choices=["scan", "build", "all", "problems"],
+        help="crawl the NIFC databases (scan) and / or write catalog/fires.csv from them (build); problems: write "
+        "catalog/problems.csv from the catalog",
+    )
+    ap.add_argument(
+        "--problems",
+        help="--catalog problems: comma-separated checks to run (default all): " + ", ".join(ProblemFinder.CHECKS),
     )
     ap.add_argument("--years", default="2014-2025", help="--catalog: years to crawl and keep, e.g. 2014-2025")
     ap.add_argument("--min-acres", type=float, default=1000.0, help="--catalog gate: largest reported size")
@@ -187,6 +196,10 @@ def main(argv: list[str] | None = None) -> int:
         ap.error("--repack needs --hf-repo")
     if a.catalog and not a.hf_repo and not a.dry_run:
         ap.error("--catalog needs --hf-repo (or --dry-run)")
+    if a.problems is not None:
+        unknown = sorted({p.strip() for p in a.problems.split(",") if p.strip()} - set(ProblemFinder.CHECKS))
+        if unknown:
+            ap.error(f"--problems: unknown checks {unknown}; known: {', '.join(ProblemFinder.CHECKS)}")
     if not any((a.check, a.status, a.links, a.extents, a.repack, a.catalog)):
         if not a.channel:
             ap.error("--channel is required")
@@ -197,6 +210,8 @@ def main(argv: list[str] | None = None) -> int:
     try:
         if a.check:
             return SetupCheck(settings).execute()
+        if a.catalog == "problems":
+            return ProblemsReport(settings).execute()
         if a.catalog:
             return CatalogBuilder(settings).execute()
         if a.status:

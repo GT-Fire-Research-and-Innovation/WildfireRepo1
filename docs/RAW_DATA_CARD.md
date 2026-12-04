@@ -24,6 +24,7 @@ catalog/raw/perimeters/*.parquet     every perimeter record of every archive lay
 catalog/raw/incidents/*.parquet      the WFIGS incident record (97 fields) of every IRWIN id the perimeters name
 catalog/raw_index.csv                one row per fire and channel: status, number of files, bytes
 catalog/fire_extents.csv             each fire's time window, ignition point and region, and how each was found
+catalog/problems.csv                 fires with a known problem: one row per fire and problem (below)
 fires/<fire_id>/
   LINKS.md, links.json               every channel of this fire: status, links to its files here, and the
                                      upstream URLs they came from (pending = channel not run yet)
@@ -101,14 +102,32 @@ WFIGS columns are empty for an incident without an IRWIN id or a WFIGS record; e
 `catalog/raw/incidents/`. `catalog/incidents.csv` lists every incident with `reason` (empty for fires), so a gate
 can be loosened without crawling again.
 
+**`catalog/problems.csv`** (`python -m fah --catalog problems`, or `MAKE = "problems"` in the catalog notebook)
+lists the fires that are wrong or hard to use in a known way, one row per fire and problem: `fire_id`, `name`,
+`year`, `problem`, `value` (the number the problem is measured by) and `detail` (a sentence). Nothing in `fires.csv`
+is changed: drop or keep the fires as your use needs. The checks, each found in the 2014-2025 catalog:
+
+| `problem` | the fire | `value` |
+|---|---|---|
+| `unidentified` | has no incident name and no IRWIN id: records of many unnamed fires share one key (the gates now drop it) | records pooled |
+| `ignition_outside_box` | has its ignition point outside its perimeters' box, from a wrong reported origin (one at 15° N 15° W): a tile centred there leaves the region | km outside |
+| `impossible_acres` | has a largest `GISAcres` bigger than its whole box; often square metres stored as acres | times the box |
+| `under_min_acres` | is under the size gate once those records are left out: only the bad size let it in | real acres |
+| `same_area` | maps the same burned area as another fire at the same time (boxes overlapping 90 %, or 30 % with sizes within 5 %): the same fire under two ids, or a complex and its part | box overlap |
+| `missed_perimeter_layers` | has records in another year's archive layer (a 2015 fire's first perimeter in the 2024 layer), which the perimeters channel does not read | layers missed |
+| `no_firms` | has no FIRMS detection at all | 0 |
+| `larger_than_tile` | has a box wider or taller than one 64 km tile | km |
+| `sparse_box` | has a box over 50 times its largest perimeter: a scattered complex, or one record with a stray piece far away | share filled |
+
 ## Region, time window, ignition point
 **Region.** The box of a fire's perimeter records (its main run: `west` / `south` / `east` / `north` in
 `catalog/fires.csv`), pushed out 32 km on every side (at least 32 km at every
 latitude of the box), so any 64 km × 64 km tile centred anywhere in the fire fits inside: on its ignition point,
 on its front on any day, or shifted at random. A fire too small to measure gets a 64 km square; larger fires get
 64 km plus their own width. `perimeters` and `ics209` query the perimeters' own box instead: they keep only the
-fire's own records, and a wider box would match neighbouring incidents. 27 fires burned wider
-than 64 km; their region still holds all their data, but no single 64 km tile holds the whole fire.
+fire's own records, and a wider box would match neighbouring incidents. 36 fires are wider or taller
+than 64 km (`larger_than_tile` in `catalog/problems.csv`); their region still holds all their data, but no single
+64 km tile holds the whole fire.
 
 **Time window.** A fire often burns before its first mapped perimeter and keeps burning after its last. Each fire's window runs
 from the earlier of its first perimeter day and the first FIRMS-active day that leads into it, to the later of

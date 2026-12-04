@@ -14,16 +14,16 @@ exposes classes (`tests/test_architecture.py` checks both).
 | Layer | Path | What it holds |
 |---|---|---|
 | 5 | `fah/__main__.py` | The command line (`python -m fah`): flags, logging, exit codes |
-| 4 | `fah/commands/` | One class per action: `CatalogBuilder` (crawl and gate the fire list), `ChannelRun` (fetch a channel), `StatusReport`, `LinksBuilder`, `ExtentsBuilder`, `Repacker`, `SetupCheck` |
+| 4 | `fah/commands/` | One class per action: `CatalogBuilder` (crawl and gate the fire list), `ProblemsReport` (its problem fires), `ChannelRun` (fetch a channel), `StatusReport`, `LinksBuilder`, `ExtentsBuilder`, `Repacker`, `SetupCheck` |
 | 3 | `fah/channels/` | One class per channel (`HistoryChannel` ... `ViirsChannel`): what it fetches, which fires it covers, the files it writes; `ChannelRegistry` lists them cheap to heavy |
 | 3 | `fah/hub/` | The Hugging Face side: `HubRepo`, `ManifestBook` (what is done), `BatchUploader`, `FireCatalog` (the repo's own `catalog/fires.csv`) |
 | 2 | `fah/sources/` | One client per upstream service: NIFC perimeters, WFIGS incidents, ICS-209-PLUS, FIRMS, GRIDMET, HRRR, GOES, GFS (Earth Engine), Earthdata, Planetary Computer, LANDFIRE, DEM, Geofabrik |
 | 2 | `fah/storage/` | File formats: gzipped GeoJSON, netCDF time series, sinusoidal mosaics, the packed `viirs.nc` |
-| 1 | `fah/core/` | `Fire` (region, window, days), incident keys and the catalog gates, boxes and pixel windows, fire extents from FIRMS, run context, results, secrets |
+| 1 | `fah/core/` | `Fire` (region, window, days), incident keys and the catalog gates, the problem checks, boxes and pixel windows, fire extents from FIRMS, run context, results, secrets |
 
 | Other | What it is |
 |---|---|
-| `notebooks/kaggle_catalog.ipynb` | Crawls and gates the fire list on Kaggle, then shows every field it found |
+| `notebooks/kaggle_catalog.ipynb` | Crawls and gates the fire list on Kaggle, then shows every field it found; or (`MAKE = "problems"`) lists its problem fires |
 | `notebooks/kaggle_data_grab.ipynb` | Runs one channel on Kaggle; run one copy per channel side by side, all uploading to the same repo |
 | `docs/RAW_DATA_CARD.md` | The repo's data card: layout, every source, a guide for newcomers, TS-SatFire parity |
 | `tests/` | Offline tests, mirroring the layers (`python -m pytest`) |
@@ -42,6 +42,7 @@ cp .env.example .env                # FIRMS map key, Earthdata token
 ## Running
 ```bash
 python -m fah --catalog all --hf-repo you/wildfire-raw-2014-2025      # first: crawl NIFC, write catalog/fires.csv
+python -m fah --catalog problems --hf-repo you/wildfire-raw-2014-2025 # catalog/problems.csv (after --extents)
 python -m fah --channel history --hf-repo you/wildfire-raw-2014-2025   # one channel, resumable
 python -m fah --status --hf-repo you/wildfire-raw-2014-2025           # progress per channel
 python -m fah --extents --hf-repo you/wildfire-raw-2014-2025          # after firms: catalog/fire_extents.csv
@@ -57,7 +58,8 @@ FirePred bands and ESRI_LULC map).
 `--catalog scan` keeps every perimeter record and WFIGS incident as served (`catalog/raw/`); `--catalog build`
 applies the gates (`--years`, `--min-acres`, `--min-days`) and writes `catalog/fires.csv`, `incidents.csv` (every
 incident and why it is not a fire) and `gates.json`. `--archive geomac|nifs|both` limits a run to one archive's
-fires.
+fires. `--catalog problems` writes `catalog/problems.csv`, the fires with a known problem (one row per fire and
+problem); `--problems a,b` runs only those checks (`fah.core.problems.ProblemFinder.CHECKS`).
 
 A channel run resumes from the repo's manifests: fires recorded ok, empty or n/a are skipped, errors are fetched again.
 With `--max-hours`, a pass over the fires that ends early is followed by a check of the channel's whole manifest in the

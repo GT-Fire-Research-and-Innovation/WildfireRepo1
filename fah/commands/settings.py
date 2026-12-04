@@ -35,7 +35,8 @@ class RunSettings:
     extents_file: str | None = None
     partial_windows: bool = False  # time-dependent channels: go ahead while some windows are not final
     local_manifests: str | None = None
-    catalog: str | None = None  # scan | build | all
+    catalog: str | None = None  # scan | build | all | problems
+    problems: tuple[str, ...] | None = None  # --catalog problems: the checks to run (None: all)
     first_year: int = 2014
     last_year: int = 2025
     min_acres: float = 1000.0
@@ -47,6 +48,8 @@ class RunSettings:
         values["work"] = Path(values.get("work") or "raw_work")
         if values.get("ids") is not None:
             values["ids"] = tuple(values["ids"])
+        if values.get("problems") is not None:
+            values["problems"] = tuple(p.strip() for p in str(values["problems"]).split(",") if p.strip())
         years = getattr(args, "years", None)
         if years:
             first, _, last = str(years).partition("-")
